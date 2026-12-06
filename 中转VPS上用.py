@@ -3,6 +3,7 @@ import re
 import ssl
 import hmac
 import json
+import math
 import time
 import shutil
 import socket
@@ -29,6 +30,9 @@ SG_PUBLIC_IP = ""
 
 MASTER_USERNAME = "aac"
 MASTER_DEFAULT_PASSWORD = "Aa1234512345AC"
+
+# 默认全局上传限速（单位 MB/s，0.2 表示约 200 KB/s ≈ 1.6 Mbps；填 0 表示不限速）
+DEFAULT_UPLOAD_LIMIT_MB = 0.2
 
 LOCAL_WEB_PORT = 5000
 LOCAL_BT_PORT = 51413
@@ -192,6 +196,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 USER_DATA_DIR = os.path.join(BASE_DIR, "user_data")
 USERS_FILE = os.path.join(BASE_DIR, "users.json")
+SETTINGS_FILE = os.path.join(USER_DATA_DIR, "settings.json")
 META_TMP_DIR = os.path.join(BASE_DIR, ".meta_tmp")
 DHT_STATE_FILE = os.path.join(USER_DATA_DIR, "dht_state.dat")
 
@@ -201,6 +206,96 @@ os.makedirs(USER_DATA_DIR, exist_ok=True)
 os.makedirs(META_TMP_DIR, exist_ok=True)
 
 data_lock = threading.Lock()
+
+
+def load_global_settings():
+    with data_lock:
+        if not os.path.isfile(SETTINGS_FILE):
+            return {'upload_limit_mb': DEFAULT_UPLOAD_LIMIT_MB}
+        try:
+            with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {'upload_limit_mb': DEFAULT_UPLOAD_LIMIT_MB}
+
+
+def save_global_settings(settings_data):
+    with data_lock:
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(settings_data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, SETTINGS_FILE)
+
+
+def get_upload_limit_mb():
+    val = load_global_settings().get('upload_limit_mb', DEFAULT_UPLOAD_LIMIT_MB)
+    try:
+        val = float(val)
+        if math.isnan(val) or math.isinf(val) or val <= 0:
+            return 0
+        return int(val) if val.is_integer() else round(val, 2)
+    except Exception:
+        return DEFAULT_UPLOAD_LIMIT_MB
+
+
+def mb_to_rate_limit(mb_val):
+    try:
+        val = float(mb_val)
+        if math.isnan(val) or math.isinf(val) or val <= 0:
+            return 0
+        return int(val * 1024 * 1024)
+    except Exception:
+        return 0
+
+
+def build_rate_settings(mb_val):
+    rate_bytes = mb_to_rate_limit(mb_val)
+    if rate_bytes == 0:
+        return {
+            'upload_rate_limit': 0,
+            'download_rate_limit': 0,
+            'rate_limit_utp': True,
+            'rate_limit_ip_overhead': False,
+            'mixed_mode_algorithm': 1,
+            'unchoke_slots_limit': -1
+        }
+    # 低速上传省流量模式：
+    # 1. rate_limit_utp=True 锁死 TCP+uTP 总上传速度，杜绝 uTP 偷跑上传浪费流量
+    # 2. rate_limit_ip_overhead=False 放行下载确认回执(ACK)，保证下载速度不被卡住
+    # 3. unchoke_slots_limit=4~10 把有限上传集中给贡献下载最快的几个节点
+    slots = max(4, min(10, int(float(mb_val) * 6)))
+    return {
+        'upload_rate_limit': rate_bytes,
+        'download_rate_limit': 0,
+        'rate_limit_utp': True,
+        'rate_limit_ip_overhead': False,
+        'mixed_mode_algorithm': 1,
+        'choking_algorithm': 0,
+        'unchoke_slots_limit': slots
+    }
+
+
+def apply_upload_limit(mb_val):
+    rate_cfg = build_rate_settings(mb_val)
+    try:
+        ses.apply_settings(rate_cfg)
+    except Exception:
+        pass
+    try:
+        meta_ses.apply_settings({
+            'upload_rate_limit': rate_cfg['upload_rate_limit'],
+            'download_rate_limit': 0,
+            'rate_limit_utp': True,
+            'rate_limit_ip_overhead': False
+        })
+    except Exception:
+        pass
+
+
+INITIAL_RATE_CFG = build_rate_settings(get_upload_limit_mb())
 
 proxy_type_socks5_pw = int(getattr(lt.proxy_type_t, 'socks5_pw', 3)) if hasattr(lt, 'proxy_type_t') else 3
 
@@ -223,7 +318,7 @@ ses = lt.session({
     'in_enc_policy': 1,
     'announce_to_all_trackers': True,
     'announce_to_all_tiers': True,
-    # VPS 直连模式恢复 1000 连接上限，隧道模式保持 500
+    # 保持高连接上限以接入更多纯做种节点（Seeders），无需上传即可满速拉取
     'connections_limit': 500 if USE_SG_GATEWAY else 1000,
     'connection_speed': 150,
     'request_timeout': 10,
@@ -231,7 +326,6 @@ ses = lt.session({
 })
 try:
     main_settings = {
-        # VPS 直连模式自动开启 uTP 抓满全网节点；隧道模式关闭 uTP 防止跨国拥塞
         'enable_outgoing_utp': not USE_SG_GATEWAY,
         'enable_incoming_utp': not USE_SG_GATEWAY,
         'prefer_rc4': False,
@@ -242,11 +336,9 @@ try:
         'send_buffer_watermark_factor': 150,
         'aio_threads': 4,
         'cache_size': 4096,
-        'mixed_mode_algorithm': 0,
-        'allow_multiple_connections_per_ip': True,
-        'unchoke_slots_limit': -1,
-        'upload_rate_limit': 0
+        'allow_multiple_connections_per_ip': True
     }
+    main_settings.update(INITIAL_RATE_CFG)
     if USE_SG_GATEWAY:
         main_settings.update({
             'announce_ip': SG_PUBLIC_IP,
@@ -285,7 +377,11 @@ try:
         'enable_outgoing_utp': True,
         'enable_incoming_utp': True,
         'prefer_rc4': False,
-        'allow_multiple_connections_per_ip': True
+        'allow_multiple_connections_per_ip': True,
+        'upload_rate_limit': INITIAL_RATE_CFG['upload_rate_limit'],
+        'download_rate_limit': 0,
+        'rate_limit_utp': True,
+        'rate_limit_ip_overhead': False
     })
     if os.path.isfile(DHT_STATE_FILE):
         with open(DHT_STATE_FILE, 'rb') as f:
@@ -845,6 +941,9 @@ HTML_TEMPLATE = r"""
         .user-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
         .user-tag { background: #e6f4ff; color: #0958d9; border: 1px solid #91caff; padding: 4px 10px; border-radius: 6px; font-size: 13px; font-weight: 500; }
         .gw-tag { background: #f6ffed; color: #389e0d; border: 1px solid #b7eb8f; padding: 4px 10px; border-radius: 6px; font-size: 12px; }
+        .limit-box { display: inline-flex; align-items: center; gap: 6px; background: #fff; border: 1px solid #d9d9d9; padding: 3px 8px; border-radius: 6px; font-size: 12px; color: #595959; }
+        .limit-box input { width: 64px; padding: 3px 6px; border: 1px solid #d9d9d9; border-radius: 4px; font-size: 12px; outline: none; }
+        .limit-box input:focus { border-color: #1677ff; }
         h3 { margin: 0 0 14px 0; font-size: 16px; }
         .card { background: white; padding: 18px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); margin-bottom: 18px; }
         .input-group { display: flex; gap: 10px; flex-wrap: wrap; }
@@ -915,6 +1014,15 @@ HTML_TEMPLATE = r"""
             <span class="gw-tag">新加坡网关出口: {{ sg_ip }}</span>
             {% else %}
             <span class="gw-tag">本机直连模式</span>
+            {% endif %}
+            {% if is_admin %}
+            <div class="limit-box" title="省流量上传限速（0.2 ≈ 200KB/s ≈ 1.6Mbps，填 0 不限速）">
+                <span>上传限速:</span>
+                <input type="number" id="uploadLimitInput" min="0" step="0.1" value="{{ upload_limit_mb }}"
+                       onkeydown="if(event.key==='Enter') saveUploadLimit(document.getElementById('saveUploadLimitBtn'))">
+                <span>MB/s</span>
+                <button class="outline sm" id="saveUploadLimitBtn" style="padding:3px 8px;" onclick="saveUploadLimit(this)">保存</button>
+            </div>
             {% endif %}
             <span class="user-tag">当前账号: {{ username }}{% if is_admin %} (主账号){% endif %}</span>
             {% if is_admin %}
@@ -1101,6 +1209,31 @@ HTML_TEMPLATE = r"""
                 return null;
             }
             return res;
+        }
+
+        async function saveUploadLimit(btnEl) {
+            const input = document.getElementById('uploadLimitInput');
+            const val = parseFloat(input.value);
+            if (isNaN(val) || val < 0) {
+                alert('请输入大于或等于 0 的数字（0 表示不限速）');
+                return;
+            }
+            const res = await apiFetch('/api/settings/upload_limit', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({upload_limit_mb: val})
+            });
+            if (!res) return;
+            const data = await res.json();
+            if (data.error) {
+                alert(data.error);
+                return;
+            }
+            input.value = data.upload_limit_mb;
+            if (btnEl) {
+                btnEl.textContent = '✓ 已生效';
+                setTimeout(() => { btnEl.textContent = '保存'; }, 1500);
+            }
         }
 
         async function openAdminModal() {
@@ -1516,7 +1649,8 @@ HTML_TEMPLATE = r"""
                         <div class="meta">
                             <span>状态: ${escapeHtml(t.state)}</span>
                             <span>进度: ${t.progress}%</span>
-                            <span>速度: ${formatSize(t.download_rate)}/s</span>
+                            <span>下载: ${formatSize(t.download_rate)}/s</span>
+                            <span>上传: ${formatSize(t.upload_rate || 0)}/s</span>
                             <span>连接数: ${t.peers}</span>
                         </div>
                     </div>
@@ -1741,8 +1875,29 @@ def index():
         user_token=user_info.get('token', ''),
         is_admin=g.is_admin,
         sg_ip=SG_PUBLIC_IP.strip(),
-        can_open_folder=CAN_OPEN_FOLDER
+        can_open_folder=CAN_OPEN_FOLDER,
+        upload_limit_mb=get_upload_limit_mb()
     )
+
+
+@app.route('/api/settings/upload_limit', methods=['POST'])
+def update_upload_limit():
+    if not g.is_admin:
+        return jsonify({'error': '无权限操作'}), 403
+    data = request.get_json() or {}
+    try:
+        val = float(data.get('upload_limit_mb', 0))
+    except (TypeError, ValueError):
+        return jsonify({'error': '请输入有效数字'}), 400
+    if math.isnan(val) or math.isinf(val) or val < 0:
+        return jsonify({'error': '限速值不能小于 0'}), 400
+
+    normalized = 0 if val == 0 else (int(val) if val.is_integer() else round(val, 2))
+    settings_data = load_global_settings()
+    settings_data['upload_limit_mb'] = normalized
+    save_global_settings(settings_data)
+    apply_upload_limit(normalized)
+    return jsonify({'status': 'ok', 'upload_limit_mb': normalized})
 
 
 @app.route('/api/admin/users', methods=['GET', 'POST'])
@@ -1996,6 +2151,7 @@ def get_status():
             'name': display_name,
             'progress': round(s.progress * 100, 2),
             'download_rate': s.download_rate,
+            'upload_rate': s.upload_rate,
             'peers': s.num_peers,
             'has_metadata': s.has_metadata,
             'state': "已完成 (已自动停止上传)" if is_done else STATE_MAP.get(int(s.state), str(s.state))
