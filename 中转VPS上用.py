@@ -1066,13 +1066,14 @@ def save_user_tasks_json(username, data):
         os.replace(tmp_path, tasks_file)
 
 
-def upsert_user_task(username, info_hash, magnet=None, name=None, selected_indices=None, completed=None):
+def upsert_user_task(username, info_hash, magnet=None, name=None, selected_indices=None, completed=None, max_download_rate=None):
     data = load_user_tasks_json(username)
     rec = data.get(info_hash, {
         'magnet': f"magnet:?xt=urn:btih:{info_hash}",
         'name': '',
         'selected_indices': [],
         'completed': False,
+        'max_download_rate': 0,
         'added_at': int(time.time())
     })
     if magnet:
@@ -1083,6 +1084,8 @@ def upsert_user_task(username, info_hash, magnet=None, name=None, selected_indic
         rec['selected_indices'] = list(selected_indices)
     if completed is not None:
         rec['completed'] = bool(completed)
+    if max_download_rate is not None:
+        rec['max_download_rate'] = max(int(rec.get('max_download_rate', 0)), int(max_download_rate))
     data[info_hash] = rec
     save_user_tasks_json(username, data)
 
@@ -1165,6 +1168,7 @@ def restore_all_users_tasks():
                 continue
             magnet = rec.get('magnet') or f"magnet:?xt=urn:btih:{info_hash}"
             selected = rec.get('selected_indices', [])
+            saved_max_rate = int(rec.get('max_download_rate', 0) or 0)
             try:
                 params = lt.parse_magnet_uri(magnet)
                 params.save_path = user_dir
@@ -1183,7 +1187,9 @@ def restore_all_users_tasks():
                     'magnet': magnet,
                     'name': rec.get('name', ''),
                     'selected_indices': selected,
-                    'prios_applied': False
+                    'prios_applied': False,
+                    'max_download_rate': saved_max_rate,
+                    'last_saved_max_rate': saved_max_rate
                 }
                 hash_owner[info_hash] = username
             except Exception:
@@ -1192,6 +1198,7 @@ def restore_all_users_tasks():
 
 def auto_stop_seeding_worker():
     last_dht_save = 0
+    last_rate_persist = 0
     while True:
         now = time.time()
         if now - last_dht_save > 60:
@@ -1205,12 +1212,24 @@ def auto_stop_seeding_worker():
             except Exception:
                 pass
 
+        should_persist_rates = (now - last_rate_persist > 20)
+        if should_persist_rates:
+            last_rate_persist = now
+
         for (username, info_hash), item in list(user_torrents.items()):
             handle = item['handle']
             if not handle.is_valid():
                 continue
             try:
                 s = handle.status()
+
+                if item.get('confirmed'):
+                    cur_rate = int(s.download_rate or 0)
+                    if cur_rate > item.get('max_download_rate', 0):
+                        item['max_download_rate'] = cur_rate
+                    if should_persist_rates and item.get('max_download_rate', 0) > item.get('last_saved_max_rate', 0):
+                        upsert_user_task(username, info_hash, max_download_rate=item['max_download_rate'])
+                        item['last_saved_max_rate'] = item['max_download_rate']
 
                 if not item.get('confirmed'):
                     if s.has_metadata and not item.get('meta_paused'):
@@ -1241,7 +1260,13 @@ def auto_stop_seeding_worker():
                 if s.has_metadata and (s.is_seeding or s.progress >= 1.0) and not is_paused:
                     handle.auto_managed(False)
                     handle.pause()
-                    upsert_user_task(username, info_hash, completed=True)
+                    upsert_user_task(
+                        username,
+                        info_hash,
+                        completed=True,
+                        max_download_rate=item.get('max_download_rate', 0)
+                    )
+                    item['last_saved_max_rate'] = item.get('max_download_rate', 0)
             except Exception:
                 pass
         time.sleep(1.5)
@@ -1792,6 +1817,19 @@ HTML_TEMPLATE = r"""
             return (bytes / 1073741824).toFixed(2) + ' GB';
         }
 
+        function formatEta(seconds, isDone) {
+            if (isDone || seconds === 0) return '已完成';
+            if (seconds == null || seconds < 0 || !isFinite(seconds)) return '计算中...';
+            const d = Math.floor(seconds / 86400);
+            const h = Math.floor((seconds % 86400) / 3600);
+            const m = Math.floor((seconds % 3600) / 60);
+            const s = Math.floor(seconds % 60);
+            if (d > 0) return `${d}天${h}小时`;
+            if (h > 0) return `${h}小时${m}分`;
+            if (m > 0) return `${m}分${s}秒`;
+            return `${s}秒`;
+        }
+
         function buildDownloadUrl(relPath) {
             const host = (IS_LOCAL_HOST && CURRENT_SG_IP) ? `${CURRENT_SG_IP}:5000` : window.location.host;
             return `${window.location.protocol}//${host}/api/download?path=${encodeURIComponent(relPath)}&u=${encodeURIComponent(USER_NAME)}&token=${encodeURIComponent(USER_TOKEN)}`;
@@ -2272,7 +2310,9 @@ HTML_TEMPLATE = r"""
                             <span>状态: ${escapeHtml(t.state)}</span>
                             <span>进度: ${t.progress}%</span>
                             <span>下载: ${formatSize(t.download_rate)}/s</span>
+                            <span>最快下载: ${formatSize(t.max_download_rate || 0)}/s</span>
                             <span>上传: ${formatSize(t.upload_rate || 0)}/s</span>
+                            <span>预计剩余: ${formatEta(t.eta_seconds, t.is_done)}</span>
                             <span>连接数: ${t.peers}</span>
                         </div>
                     </div>
@@ -2871,7 +2911,9 @@ def upload_torrent():
             'magnet': f"magnet:?xt=urn:btih:{info_hash}",
             'name': ti.name(),
             'selected_indices': None,
-            'prios_applied': False
+            'prios_applied': False,
+            'max_download_rate': 0,
+            'last_saved_max_rate': 0
         }
         hash_owner[info_hash] = username
         return jsonify({'status': 'ok', 'hash': info_hash})
@@ -2942,7 +2984,9 @@ def parse_magnet():
             'magnet': magnet,
             'name': '',
             'selected_indices': None,
-            'prios_applied': False
+            'prios_applied': False,
+            'max_download_rate': 0,
+            'last_saved_max_rate': 0
         }
         hash_owner[info_hash] = username
         return jsonify({'status': 'ok', 'hash': info_hash})
@@ -2961,14 +3005,40 @@ def get_status():
         if not handle.is_valid():
             continue
         s = handle.status()
+        cur_rate = int(s.download_rate or 0)
+        if cur_rate > item.get('max_download_rate', 0):
+            item['max_download_rate'] = cur_rate
+
         is_done = s.has_metadata and (s.is_seeding or s.progress >= 1.0)
+        if is_done:
+            eta_seconds = 0
+        elif s.has_metadata and cur_rate > 0:
+            total_wanted = getattr(s, 'total_wanted', 0)
+            total_wanted_done = getattr(s, 'total_wanted_done', 0)
+            if total_wanted > 0:
+                remaining_bytes = max(0, total_wanted - total_wanted_done)
+                eta_seconds = int(remaining_bytes / cur_rate)
+            else:
+                total_all = getattr(s, 'total', 0)
+                done_all = getattr(s, 'total_done', 0)
+                if total_all > 0:
+                    remaining_bytes = max(0, total_all - done_all)
+                    eta_seconds = int(remaining_bytes / cur_rate)
+                else:
+                    eta_seconds = -1
+        else:
+            eta_seconds = -1
+
         display_name = s.name if s.name else (item.get('name') or f"获取元数据中 ({info_hash[:8]}...)")
         result.append({
             'hash': info_hash,
             'magnet': item.get('magnet') or f"magnet:?xt=urn:btih:{info_hash}",
             'name': display_name,
             'progress': round(s.progress * 100, 2),
-            'download_rate': s.download_rate,
+            'download_rate': cur_rate,
+            'max_download_rate': item.get('max_download_rate', 0),
+            'eta_seconds': eta_seconds,
+            'is_done': is_done,
             'upload_rate': s.upload_rate,
             'peers': s.num_peers,
             'has_metadata': s.has_metadata,
@@ -3072,7 +3142,8 @@ def torrent_files(info_hash):
         magnet=item.get('magnet'),
         name=s.name,
         selected_indices=selected_indices,
-        completed=False
+        completed=False,
+        max_download_rate=item.get('max_download_rate', 0)
     )
     return jsonify({'status': 'ok'})
 
