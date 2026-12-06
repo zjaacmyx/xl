@@ -1,10 +1,15 @@
 import os
 import re
 import ssl
+import sys
+import gzip
+import zlib
 import hmac
 import json
 import math
 import time
+import asyncio
+import base64
 import shutil
 import socket
 import struct
@@ -14,7 +19,9 @@ import tempfile
 import threading
 import subprocess
 import urllib.parse
+import urllib.error
 import urllib.request
+import http.cookiejar
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import libtorrent as lt
 from flask import (
@@ -22,9 +29,8 @@ from flask import (
     Response, send_file, after_this_request, abort, session, redirect, url_for, g
 )
 
-# ================= 必填配置 =================
-# 填写新加坡中转 VPS 公网 IP（Win10 或内网 Linux 使用隧道穿透）；
-# 若直接部署在拥有公网 IP 的 VPS 上，将此处改为空字符串 "" 即可自动转为直连模式。
+# ================= 默认配置 =================
+# 初始中转 VPS IP（可在网页右上角随时修改、一键安装与测试；留空为直连模式）
 SG_PUBLIC_IP = ""
 # ===========================================
 
@@ -35,16 +41,23 @@ MASTER_DEFAULT_PASSWORD = "Aa1234512345AC"
 DEFAULT_UPLOAD_LIMIT_MB = 0.2
 
 LOCAL_WEB_PORT = 5000
+LOCAL_PROXY_PORT = 10808
 LOCAL_BT_PORT = 51413
 LOCAL_META_PORT = 51414
 SG_TUNNEL_PORT = 51820
 SG_SOCKS5_PORT = 51821
 SOCK_BUF_SIZE = 4 * 1024 * 1024
 
+CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+BROWSER_VIEW_W = 1280
+BROWSER_VIEW_H = 800
+
 IS_WINDOWS = (os.name == 'nt')
 HAS_LINUX_GUI = (not IS_WINDOWS) and bool(os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY'))
 CAN_OPEN_FOLDER = IS_WINDOWS or HAS_LINUX_GUI
-USE_SG_GATEWAY = bool(SG_PUBLIC_IP and SG_PUBLIC_IP.strip())
 
 # Linux 环境下自动提升单进程最大文件描述符限制，防止高并发连接报错
 if not IS_WINDOWS:
@@ -56,6 +69,297 @@ if not IS_WINDOWS:
             resource.setrlimit(resource.RLIMIT_NOFILE, (target_nofile, hard))
     except Exception:
         pass
+
+# ====== 中转网关服务端部署代码（用于一键 SSH 安装） ======
+SG_GATEWAY_SCRIPT = f'''#!/usr/bin/env python3
+import os
+import socket
+import struct
+import threading
+import time
+
+TUNNEL_PORT = {SG_TUNNEL_PORT}
+SOCKS5_PORT = {SG_SOCKS5_PORT}
+WEB_PORT = {LOCAL_WEB_PORT}
+BT_PORT = {LOCAL_BT_PORT}
+AUTH_USER = {json.dumps(MASTER_USERNAME)}
+AUTH_PASS = {json.dumps(MASTER_DEFAULT_PASSWORD)}
+BUF_SIZE = 4 * 1024 * 1024
+
+try:
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = min(65535, hard) if hard > 0 else 65535
+    if soft < target:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+except Exception:
+    pass
+
+
+def tune_socket(sock):
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, BUF_SIZE)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, BUF_SIZE)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except Exception:
+        pass
+
+
+def recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def pipe_sockets(a, b):
+    def forward(src, dst):
+        try:
+            while True:
+                data = src.recv(262144)
+                if not data:
+                    break
+                dst.sendall(data)
+        except Exception:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
+
+    t1 = threading.Thread(target=forward, args=(a, b), daemon=True)
+    t2 = threading.Thread(target=forward, args=(b, a), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    for s in (a, b):
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+ctrl_lock = threading.Lock()
+active_ctrl = None
+pending_lock = threading.Lock()
+pending_conns = {{}}
+cid_counter = 0
+
+
+def next_cid():
+    global cid_counter
+    with pending_lock:
+        cid_counter = (cid_counter + 1) & 0x7FFFFFFF
+        if cid_counter == 0:
+            cid_counter = 1
+        return cid_counter
+
+
+def handle_tunnel_conn(conn):
+    global active_ctrl
+    tune_socket(conn)
+    conn.settimeout(10)
+    try:
+        magic = recv_exact(conn, 4)
+        if not magic:
+            conn.close()
+            return
+        if magic == b'PING':
+            conn.sendall(b'PONG')
+            conn.close()
+            return
+        if magic == b'CTRL':
+            slen_b = recv_exact(conn, 1)
+            if not slen_b:
+                conn.close()
+                return
+            pwd = recv_exact(conn, slen_b[0])
+            if not pwd or pwd.decode('utf-8', errors='ignore') != AUTH_PASS:
+                conn.sendall(b'ERR')
+                conn.close()
+                return
+            conn.sendall(b'OK\\n')
+            conn.settimeout(35)
+            with ctrl_lock:
+                old = active_ctrl
+                active_ctrl = conn
+            if old and old is not conn:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+            while True:
+                b = conn.recv(1)
+                if not b:
+                    break
+            with ctrl_lock:
+                if active_ctrl is conn:
+                    active_ctrl = None
+            conn.close()
+            return
+
+        if magic == b'DATA':
+            hdr = recv_exact(conn, 5)
+            if not hdr:
+                conn.close()
+                return
+            cid = struct.unpack('!I', hdr[:4])[0]
+            slen = hdr[4]
+            pwd = recv_exact(conn, slen)
+            if not pwd or pwd.decode('utf-8', errors='ignore') != AUTH_PASS:
+                conn.close()
+                return
+            with pending_lock:
+                ext_sock = pending_conns.pop(cid, None)
+            if not ext_sock:
+                conn.close()
+                return
+            conn.settimeout(None)
+            ext_sock.settimeout(None)
+            pipe_sockets(ext_sock, conn)
+            return
+    except Exception:
+        pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def tunnel_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('0.0.0.0', TUNNEL_PORT))
+    srv.listen(512)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle_tunnel_conn, args=(conn,), daemon=True).start()
+
+
+def public_forward_server(listen_port, svc_code):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('0.0.0.0', listen_port))
+    srv.listen(512)
+    while True:
+        ext_sock, _ = srv.accept()
+        tune_socket(ext_sock)
+        with ctrl_lock:
+            ctrl = active_ctrl
+        if not ctrl:
+            ext_sock.close()
+            continue
+        cid = next_cid()
+        with pending_lock:
+            pending_conns[cid] = ext_sock
+        try:
+            ctrl.sendall(bytes([svc_code]) + struct.pack('!I', cid))
+        except Exception:
+            with pending_lock:
+                pending_conns.pop(cid, None)
+            ext_sock.close()
+            continue
+
+        def expire_check(c):
+            time.sleep(10)
+            with pending_lock:
+                s = pending_conns.pop(c, None)
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=expire_check, args=(cid,), daemon=True).start()
+
+
+def handle_socks5(conn):
+    tune_socket(conn)
+    conn.settimeout(15)
+    remote = None
+    try:
+        hdr = recv_exact(conn, 2)
+        if not hdr or hdr[0] != 5:
+            conn.close()
+            return
+        methods = recv_exact(conn, hdr[1])
+        if not methods or 2 not in methods:
+            conn.sendall(b'\\x05\\xff')
+            conn.close()
+            return
+        conn.sendall(b'\\x05\\x02')
+
+        ver = recv_exact(conn, 1)
+        if not ver or ver[0] != 1:
+            conn.close()
+            return
+        ulen = recv_exact(conn, 1)[0]
+        uname = recv_exact(conn, ulen).decode('utf-8', errors='ignore')
+        plen = recv_exact(conn, 1)[0]
+        passwd = recv_exact(conn, plen).decode('utf-8', errors='ignore')
+        if uname != AUTH_USER or passwd != AUTH_PASS:
+            conn.sendall(b'\\x01\\x01')
+            conn.close()
+            return
+        conn.sendall(b'\\x01\\x00')
+
+        req = recv_exact(conn, 4)
+        if not req or req[1] != 1:
+            conn.sendall(b'\\x05\\x07\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00')
+            conn.close()
+            return
+        atyp = req[3]
+        if atyp == 1:
+            dst_host = socket.inet_ntoa(recv_exact(conn, 4))
+        elif atyp == 3:
+            dlen = recv_exact(conn, 1)[0]
+            dst_host = recv_exact(conn, dlen).decode('utf-8', errors='ignore')
+        elif atyp == 4:
+            dst_host = socket.inet_ntop(socket.AF_INET6, recv_exact(conn, 16))
+        else:
+            conn.close()
+            return
+        dst_port = struct.unpack('!H', recv_exact(conn, 2))[0]
+
+        remote = socket.create_connection((dst_host, dst_port), timeout=10)
+        tune_socket(remote)
+        conn.sendall(b'\\x05\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00')
+        conn.settimeout(None)
+        remote.settimeout(None)
+        pipe_sockets(conn, remote)
+        return
+    except Exception:
+        pass
+    for s in (conn, remote):
+        if s:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def socks5_server():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('0.0.0.0', SOCKS5_PORT))
+    srv.listen(512)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle_socks5, args=(conn,), daemon=True).start()
+
+
+if __name__ == '__main__':
+    threading.Thread(target=tunnel_server, daemon=True).start()
+    threading.Thread(target=public_forward_server, args=(WEB_PORT, 1), daemon=True).start()
+    threading.Thread(target=public_forward_server, args=(BT_PORT, 2), daemon=True).start()
+    socks5_server()
+'''
 
 
 def tune_socket(sock):
@@ -107,87 +411,7 @@ def pipe_sockets(sock_a, sock_b):
             pass
 
 
-def open_data_stream(service_code, cid):
-    local_port = LOCAL_WEB_PORT if service_code == 1 else LOCAL_BT_PORT
-    local_sock = None
-    remote_sock = None
-    try:
-        local_sock = socket.create_connection(('127.0.0.1', local_port), timeout=5)
-        tune_socket(local_sock)
-
-        remote_sock = socket.create_connection((SG_PUBLIC_IP, SG_TUNNEL_PORT), timeout=8)
-        tune_socket(remote_sock)
-
-        secret_b = MASTER_DEFAULT_PASSWORD.encode('utf-8')
-        remote_sock.sendall(
-            b'DATA' + struct.pack('!I', cid) + bytes([len(secret_b)]) + secret_b
-        )
-
-        local_sock.settimeout(None)
-        remote_sock.settimeout(None)
-        pipe_sockets(remote_sock, local_sock)
-    except Exception:
-        for s in (local_sock, remote_sock):
-            if s:
-                try:
-                    s.close()
-                except Exception:
-                    pass
-
-
-def tunnel_client_worker():
-    secret_b = MASTER_DEFAULT_PASSWORD.encode('utf-8')
-    while True:
-        ctrl = None
-        try:
-            ctrl = socket.create_connection((SG_PUBLIC_IP, SG_TUNNEL_PORT), timeout=8)
-            tune_socket(ctrl)
-            ctrl.sendall(b'CTRL' + bytes([len(secret_b)]) + secret_b)
-
-            ack = recv_exact(ctrl, 3)
-            if ack != b'OK\n':
-                print("[隧道鉴权失败] 请检查本地与新加坡的密码是否一致")
-                ctrl.close()
-                time.sleep(5)
-                continue
-
-            print(f"[隧道已打通] 外网入口已就绪: http://{SG_PUBLIC_IP}:{LOCAL_WEB_PORT}")
-            stop_hb = threading.Event()
-
-            def heartbeat():
-                while not stop_hb.wait(10):
-                    try:
-                        ctrl.sendall(b'\x00')
-                    except Exception:
-                        break
-
-            threading.Thread(target=heartbeat, daemon=True).start()
-
-            ctrl.settimeout(None)
-            while True:
-                hdr = recv_exact(ctrl, 5)
-                if not hdr:
-                    break
-                svc = hdr[0]
-                cid = struct.unpack('!I', hdr[1:5])[0]
-                threading.Thread(target=open_data_stream, args=(svc, cid), daemon=True).start()
-
-            stop_hb.set()
-        except Exception as e:
-            print(f"[等待新加坡网关] 正在重连 {SG_PUBLIC_IP}:{SG_TUNNEL_PORT} ({e})...")
-        finally:
-            if ctrl:
-                try:
-                    ctrl.close()
-                except Exception:
-                    pass
-        time.sleep(3)
-
-
-if USE_SG_GATEWAY:
-    threading.Thread(target=tunnel_client_worker, daemon=True).start()
-
-# ====== Flask & 双引擎下载核心 ======
+# ====== Flask & 全局设置状态 ======
 
 app = Flask(__name__)
 app.secret_key = os.urandom(24)
@@ -211,7 +435,11 @@ data_lock = threading.Lock()
 def load_global_settings():
     with data_lock:
         if not os.path.isfile(SETTINGS_FILE):
-            return {'upload_limit_mb': DEFAULT_UPLOAD_LIMIT_MB}
+            return {
+                'upload_limit_mb': DEFAULT_UPLOAD_LIMIT_MB,
+                'sg_public_ip': SG_PUBLIC_IP.strip(),
+                'authorized_ips': []
+            }
         try:
             with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
@@ -219,7 +447,11 @@ def load_global_settings():
                     return data
         except Exception:
             pass
-        return {'upload_limit_mb': DEFAULT_UPLOAD_LIMIT_MB}
+        return {
+            'upload_limit_mb': DEFAULT_UPLOAD_LIMIT_MB,
+            'sg_public_ip': SG_PUBLIC_IP.strip(),
+            'authorized_ips': []
+        }
 
 
 def save_global_settings(settings_data):
@@ -228,6 +460,10 @@ def save_global_settings(settings_data):
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(settings_data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, SETTINGS_FILE)
+
+
+def get_current_sg_ip():
+    return str(load_global_settings().get('sg_public_ip', SG_PUBLIC_IP) or '').strip()
 
 
 def get_upload_limit_mb():
@@ -251,42 +487,505 @@ def mb_to_rate_limit(mb_val):
         return 0
 
 
-def build_rate_settings(mb_val):
+# ====== 本地浏览器专用 SOCKS5 + HTTP/HTTPS 混合中转代理（端口 10808） ======
+
+AUTHORIZED_PROXY_IPS = set(load_global_settings().get('authorized_ips', []))
+AUTHORIZED_PROXY_IPS.update({'127.0.0.1', '::1'})
+
+
+def get_client_real_ip():
+    xff = request.headers.get('X-Forwarded-For', '')
+    if xff:
+        ip = xff.split(',')[0].strip()
+    else:
+        ip = (request.remote_addr or '').strip()
+    if ip.startswith('::ffff:'):
+        ip = ip[7:]
+    return ip
+
+
+def authorize_client_ip(ip_str):
+    if not ip_str:
+        return
+    if ip_str.startswith('::ffff:'):
+        ip_str = ip_str[7:]
+    if ip_str not in AUTHORIZED_PROXY_IPS:
+        AUTHORIZED_PROXY_IPS.add(ip_str)
+        st = load_global_settings()
+        ips = [x for x in st.get('authorized_ips', []) if x != ip_str]
+        ips.append(ip_str)
+        st['authorized_ips'] = ips[-30:]
+        save_global_settings(st)
+
+
+def verify_proxy_credentials(username, password):
+    if not username or not password:
+        return False
+    users = load_users()
+    uinfo = users.get(username)
+    if uinfo and hmac.compare_digest(password, uinfo.get('password', '')):
+        return True
+    if username == MASTER_USERNAME and hmac.compare_digest(password, MASTER_DEFAULT_PASSWORD):
+        return True
+    return False
+
+
+def connect_outbound(dst_host, dst_port, timeout=12):
+    """连接目标网站；若配置了中转网关 IP，自动链式转发至中转网关出口"""
+    sg_ip = get_current_sg_ip()
+    if sg_ip:
+        sock = socket.create_connection((sg_ip, SG_SOCKS5_PORT), timeout=timeout)
+        tune_socket(sock)
+        sock.settimeout(timeout)
+        sock.sendall(b'\x05\x01\x02')
+        if recv_exact(sock, 2) != b'\x05\x02':
+            sock.close()
+            raise ConnectionError("中转网关 SOCKS5 握手失败")
+        u_b = MASTER_USERNAME.encode('utf-8')
+        p_b = MASTER_DEFAULT_PASSWORD.encode('utf-8')
+        sock.sendall(b'\x01' + bytes([len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+        if recv_exact(sock, 2) != b'\x01\x00':
+            sock.close()
+            raise ConnectionError("中转网关 SOCKS5 鉴权失败")
+        h_b = dst_host.encode('utf-8')
+        sock.sendall(b'\x05\x01\x00\x03' + bytes([len(h_b)]) + h_b + struct.pack('!H', int(dst_port)))
+        resp = recv_exact(sock, 4)
+        if not resp or resp[1] != 0:
+            sock.close()
+            raise ConnectionError("中转网关连接目标失败")
+        atyp = resp[3]
+        if atyp == 1:
+            recv_exact(sock, 6)
+        elif atyp == 3:
+            dlen = recv_exact(sock, 1)[0]
+            recv_exact(sock, dlen + 2)
+        elif atyp == 4:
+            recv_exact(sock, 18)
+        sock.settimeout(None)
+        return sock
+
+    sock = socket.create_connection((dst_host, int(dst_port)), timeout=timeout)
+    tune_socket(sock)
+    sock.settimeout(None)
+    return sock
+
+
+def handle_local_socks5(conn, peer_ip):
+    remote = None
+    try:
+        nmethods_b = recv_exact(conn, 1)
+        if not nmethods_b:
+            conn.close()
+            return
+        methods = recv_exact(conn, nmethods_b[0]) or b''
+        is_ip_ok = (peer_ip in AUTHORIZED_PROXY_IPS)
+
+        if is_ip_ok and (0 in methods):
+            conn.sendall(b'\x05\x00')
+        elif 2 in methods:
+            conn.sendall(b'\x05\x02')
+            ver = recv_exact(conn, 1)
+            if not ver or ver[0] != 1:
+                conn.close()
+                return
+            ulen = recv_exact(conn, 1)[0]
+            uname = recv_exact(conn, ulen).decode('utf-8', errors='ignore')
+            plen = recv_exact(conn, 1)[0]
+            passwd = recv_exact(conn, plen).decode('utf-8', errors='ignore')
+            if not verify_proxy_credentials(uname, passwd):
+                conn.sendall(b'\x01\x01')
+                conn.close()
+                return
+            conn.sendall(b'\x01\x00')
+        else:
+            conn.sendall(b'\x05\xff')
+            conn.close()
+            return
+
+        req = recv_exact(conn, 4)
+        if not req or req[1] != 1:
+            conn.sendall(b'\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00')
+            conn.close()
+            return
+        atyp = req[3]
+        if atyp == 1:
+            dst_host = socket.inet_ntoa(recv_exact(conn, 4))
+        elif atyp == 3:
+            dlen = recv_exact(conn, 1)[0]
+            dst_host = recv_exact(conn, dlen).decode('utf-8', errors='ignore')
+        elif atyp == 4:
+            dst_host = socket.inet_ntop(socket.AF_INET6, recv_exact(conn, 16))
+        else:
+            conn.close()
+            return
+        dst_port = struct.unpack('!H', recv_exact(conn, 2))[0]
+
+        remote = connect_outbound(dst_host, dst_port, timeout=12)
+        conn.sendall(b'\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00')
+        conn.settimeout(None)
+        pipe_sockets(conn, remote)
+        return
+    except Exception:
+        pass
+    for s in (conn, remote):
+        if s:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def handle_local_http_proxy(conn, peer_ip, first_byte):
+    remote = None
+    try:
+        buf = bytearray(first_byte)
+        while b'\r\n\r\n' not in buf and len(buf) < 65536:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+
+        hdr_end = buf.find(b'\r\n\r\n')
+        if hdr_end == -1:
+            conn.close()
+            return
+
+        head_bytes = bytes(buf[:hdr_end])
+        extra_body = bytes(buf[hdr_end + 4:])
+        lines = head_bytes.decode('latin-1').split('\r\n')
+        req_parts = lines[0].split()
+        if len(req_parts) < 3:
+            conn.close()
+            return
+        method, target, proto = req_parts[0].upper(), req_parts[1], req_parts[2]
+
+        headers = {}
+        raw_headers = []
+        for line in lines[1:]:
+            if ':' in line:
+                k, v = line.split(':', 1)
+                headers[k.strip().lower()] = v.strip()
+                raw_headers.append((k.strip(), v.strip()))
+
+        is_authed = (peer_ip in AUTHORIZED_PROXY_IPS)
+        if not is_authed:
+            pauth = headers.get('proxy-authorization', '')
+            if pauth.lower().startswith('basic '):
+                try:
+                    decoded = base64.b64decode(pauth[6:].strip()).decode('utf-8', errors='ignore')
+                    if ':' in decoded:
+                        u, p = decoded.split(':', 1)
+                        is_authed = verify_proxy_credentials(u, p)
+                except Exception:
+                    pass
+
+        if not is_authed:
+            conn.sendall(
+                b'HTTP/1.1 407 Proxy Authentication Required\r\n'
+                b'Proxy-Authenticate: Basic realm="VPS Relay Proxy"\r\n'
+                b'Content-Length: 0\r\n'
+                b'Connection: close\r\n\r\n'
+            )
+            conn.close()
+            return
+
+        if method == 'CONNECT':
+            if ':' in target:
+                dst_host, port_s = target.rsplit(':', 1)
+                dst_port = int(port_s)
+            else:
+                dst_host, dst_port = target, 443
+            remote = connect_outbound(dst_host, dst_port, timeout=12)
+            conn.sendall(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            conn.settimeout(None)
+            if extra_body:
+                remote.sendall(extra_body)
+            pipe_sockets(conn, remote)
+            return
+
+        parsed = urllib.parse.urlparse(target)
+        dst_host = parsed.hostname or headers.get('host', '').split(':')[0]
+        dst_port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        rel_path = parsed.path or '/'
+        if parsed.query:
+            rel_path += '?' + parsed.query
+        if not dst_host:
+            conn.close()
+            return
+
+        remote = connect_outbound(dst_host, dst_port, timeout=12)
+        conn.settimeout(None)
+        out_lines = [f"{method} {rel_path} {proto}"]
+        for k, v in raw_headers:
+            kl = k.lower()
+            if kl in ('proxy-authorization', 'proxy-connection'):
+                continue
+            out_lines.append(f"{k}: {v}")
+        out_raw = ('\r\n'.join(out_lines) + '\r\n\r\n').encode('latin-1') + extra_body
+        remote.sendall(out_raw)
+        pipe_sockets(conn, remote)
+        return
+    except Exception:
+        pass
+    for s in (conn, remote):
+        if s:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def handle_local_proxy_conn(conn):
+    tune_socket(conn)
+    conn.settimeout(12)
+    try:
+        peer_ip = conn.getpeername()[0]
+        if peer_ip.startswith('::ffff:'):
+            peer_ip = peer_ip[7:]
+        first = recv_exact(conn, 1)
+        if not first:
+            conn.close()
+            return
+        if first == b'\x05':
+            handle_local_socks5(conn, peer_ip)
+        else:
+            handle_local_http_proxy(conn, peer_ip, first)
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def start_local_proxy_server():
+    try:
+        if not IS_WINDOWS:
+            subprocess.run(
+                ['ufw', 'allow', f'{LOCAL_PROXY_PORT}/tcp'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+            )
+    except Exception:
+        pass
+
+    def serve():
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('0.0.0.0', LOCAL_PROXY_PORT))
+        srv.listen(512)
+        while True:
+            try:
+                conn, _ = srv.accept()
+                threading.Thread(target=handle_local_proxy_conn, args=(conn,), daemon=True).start()
+            except Exception:
+                time.sleep(0.1)
+
+    threading.Thread(target=serve, daemon=True).start()
+
+
+start_local_proxy_server()
+
+
+# ====== 动态隧道客户端管理 ======
+
+tunnel_state_lock = threading.Lock()
+tunnel_generation = 0
+active_ctrl_socket = None
+
+
+def open_data_stream(sg_ip, service_code, cid):
+    local_port = LOCAL_WEB_PORT if service_code == 1 else LOCAL_BT_PORT
+    local_sock = None
+    remote_sock = None
+    try:
+        local_sock = socket.create_connection(('127.0.0.1', local_port), timeout=5)
+        tune_socket(local_sock)
+
+        remote_sock = socket.create_connection((sg_ip, SG_TUNNEL_PORT), timeout=8)
+        tune_socket(remote_sock)
+
+        secret_b = MASTER_DEFAULT_PASSWORD.encode('utf-8')
+        remote_sock.sendall(
+            b'DATA' + struct.pack('!I', cid) + bytes([len(secret_b)]) + secret_b
+        )
+
+        local_sock.settimeout(None)
+        remote_sock.settimeout(None)
+        pipe_sockets(remote_sock, local_sock)
+    except Exception:
+        for s in (local_sock, remote_sock):
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+
+
+def tunnel_client_worker(my_gen, sg_ip):
+    global active_ctrl_socket
+    secret_b = MASTER_DEFAULT_PASSWORD.encode('utf-8')
+    while True:
+        with tunnel_state_lock:
+            if my_gen != tunnel_generation or not sg_ip:
+                return
+        ctrl = None
+        try:
+            ctrl = socket.create_connection((sg_ip, SG_TUNNEL_PORT), timeout=8)
+            tune_socket(ctrl)
+            ctrl.sendall(b'CTRL' + bytes([len(secret_b)]) + secret_b)
+
+            ack = recv_exact(ctrl, 3)
+            if ack != b'OK\n':
+                print("[隧道鉴权失败] 请检查本地与中转 VPS 的密码是否一致")
+                ctrl.close()
+                time.sleep(5)
+                continue
+
+            with tunnel_state_lock:
+                if my_gen != tunnel_generation:
+                    ctrl.close()
+                    return
+                active_ctrl_socket = ctrl
+
+            print(f"[隧道已打通] 外网入口已就绪: http://{sg_ip}:{LOCAL_WEB_PORT}")
+            stop_hb = threading.Event()
+
+            def heartbeat():
+                while not stop_hb.wait(10):
+                    try:
+                        ctrl.sendall(b'\x00')
+                    except Exception:
+                        break
+
+            threading.Thread(target=heartbeat, daemon=True).start()
+
+            ctrl.settimeout(None)
+            while True:
+                hdr = recv_exact(ctrl, 5)
+                if not hdr:
+                    break
+                svc = hdr[0]
+                cid = struct.unpack('!I', hdr[1:5])[0]
+                threading.Thread(target=open_data_stream, args=(sg_ip, svc, cid), daemon=True).start()
+
+            stop_hb.set()
+        except Exception as e:
+            with tunnel_state_lock:
+                if my_gen != tunnel_generation:
+                    return
+            print(f"[等待中转网关] 正在重连 {sg_ip}:{SG_TUNNEL_PORT} ({e})...")
+        finally:
+            with tunnel_state_lock:
+                if active_ctrl_socket is ctrl:
+                    active_ctrl_socket = None
+            if ctrl:
+                try:
+                    ctrl.close()
+                except Exception:
+                    pass
+        time.sleep(3)
+
+
+def restart_tunnel_worker(sg_ip):
+    global tunnel_generation, active_ctrl_socket
+    sg_ip = (sg_ip or '').strip()
+    with tunnel_state_lock:
+        tunnel_generation += 1
+        my_gen = tunnel_generation
+        old_sock = active_ctrl_socket
+        active_ctrl_socket = None
+    if old_sock:
+        try:
+            old_sock.close()
+        except Exception:
+            pass
+    if sg_ip:
+        threading.Thread(target=tunnel_client_worker, args=(my_gen, sg_ip), daemon=True).start()
+
+
+# ====== 双引擎下载核心 ======
+
+proxy_type_none = int(getattr(lt.proxy_type_t, 'none', 0)) if hasattr(lt, 'proxy_type_t') else 0
+proxy_type_socks5_pw = int(getattr(lt.proxy_type_t, 'socks5_pw', 3)) if hasattr(lt, 'proxy_type_t') else 3
+
+
+def build_engine_settings(mb_val, sg_ip):
+    use_sg = bool(sg_ip)
     rate_bytes = mb_to_rate_limit(mb_val)
     if rate_bytes == 0:
-        return {
+        cfg = {
             'upload_rate_limit': 0,
             'download_rate_limit': 0,
+            'enable_outgoing_utp': not use_sg,
+            'enable_incoming_utp': not use_sg,
             'rate_limit_utp': True,
             'rate_limit_ip_overhead': False,
             'mixed_mode_algorithm': 1,
-            'unchoke_slots_limit': -1
+            'unchoke_slots_limit': -1,
+            'connections_limit': 500 if use_sg else 1500
         }
-    # 低速上传省流量模式：
-    # 1. rate_limit_utp=True 锁死 TCP+uTP 总上传速度，杜绝 uTP 偷跑上传浪费流量
-    # 2. rate_limit_ip_overhead=False 放行下载确认回执(ACK)，保证下载速度不被卡住
-    # 3. unchoke_slots_limit=4~10 把有限上传集中给贡献下载最快的几个节点
-    slots = max(4, min(10, int(float(mb_val) * 6)))
-    return {
-        'upload_rate_limit': rate_bytes,
-        'download_rate_limit': 0,
-        'rate_limit_utp': True,
-        'rate_limit_ip_overhead': False,
-        'mixed_mode_algorithm': 1,
-        'choking_algorithm': 0,
-        'unchoke_slots_limit': slots
-    }
+    else:
+        val_f = float(mb_val)
+        slots = 0 if val_f <= 0.5 else max(1, min(6, int(val_f * 2)))
+        cfg = {
+            'upload_rate_limit': rate_bytes,
+            'download_rate_limit': 0,
+            'enable_outgoing_utp': False,
+            'enable_incoming_utp': False,
+            'rate_limit_utp': True,
+            'rate_limit_ip_overhead': False,
+            'mixed_mode_algorithm': 0,
+            'choking_algorithm': 0,
+            'unchoke_slots_limit': slots,
+            'connections_limit': 500 if use_sg else 2000
+        }
+
+    cfg.update({
+        'enable_lsd': not use_sg,
+        'enable_upnp': not use_sg,
+        'enable_natpmp': not use_sg
+    })
+
+    if use_sg:
+        cfg.update({
+            'announce_ip': sg_ip,
+            'proxy_type': proxy_type_socks5_pw,
+            'proxy_hostname': sg_ip,
+            'proxy_port': SG_SOCKS5_PORT,
+            'proxy_username': MASTER_USERNAME,
+            'proxy_password': MASTER_DEFAULT_PASSWORD,
+            'proxy_peer_connections': True,
+            'proxy_tracker_connections': True,
+            'proxy_hostnames': True,
+            'anonymous_mode': False
+        })
+    else:
+        cfg.update({
+            'announce_ip': '',
+            'proxy_type': proxy_type_none,
+            'proxy_hostname': '',
+            'proxy_port': 0,
+            'proxy_username': '',
+            'proxy_password': '',
+            'proxy_peer_connections': False,
+            'proxy_tracker_connections': False,
+            'proxy_hostnames': False
+        })
+    return cfg
 
 
-def apply_upload_limit(mb_val):
-    rate_cfg = build_rate_settings(mb_val)
+def apply_runtime_settings(mb_val=None, sg_ip=None):
+    if mb_val is None:
+        mb_val = get_upload_limit_mb()
+    if sg_ip is None:
+        sg_ip = get_current_sg_ip()
+    cfg = build_engine_settings(mb_val, sg_ip)
     try:
-        ses.apply_settings(rate_cfg)
+        ses.apply_settings(cfg)
     except Exception:
         pass
     try:
         meta_ses.apply_settings({
-            'upload_rate_limit': rate_cfg['upload_rate_limit'],
+            'upload_rate_limit': cfg['upload_rate_limit'],
             'download_rate_limit': 0,
             'rate_limit_utp': True,
             'rate_limit_ip_overhead': False
@@ -295,9 +994,9 @@ def apply_upload_limit(mb_val):
         pass
 
 
-INITIAL_RATE_CFG = build_rate_settings(get_upload_limit_mb())
-
-proxy_type_socks5_pw = int(getattr(lt.proxy_type_t, 'socks5_pw', 3)) if hasattr(lt, 'proxy_type_t') else 3
+INITIAL_SG_IP = get_current_sg_ip()
+INITIAL_USE_SG = bool(INITIAL_SG_IP)
+INITIAL_RATE_CFG = build_engine_settings(get_upload_limit_mb(), INITIAL_SG_IP)
 
 DHT_NODES = (
     'router.bittorrent.com:6881,'
@@ -311,26 +1010,25 @@ DHT_NODES = (
 ses = lt.session({
     'listen_interfaces': f'0.0.0.0:{LOCAL_BT_PORT}',
     'enable_dht': True,
-    'enable_lsd': not USE_SG_GATEWAY,
-    'enable_upnp': not USE_SG_GATEWAY,
-    'enable_natpmp': not USE_SG_GATEWAY,
+    'enable_lsd': not INITIAL_USE_SG,
+    'enable_upnp': not INITIAL_USE_SG,
+    'enable_natpmp': not INITIAL_USE_SG,
     'out_enc_policy': 1,
     'in_enc_policy': 1,
     'announce_to_all_trackers': True,
     'announce_to_all_tiers': True,
-    # 保持高连接上限以接入更多纯做种节点（Seeders），无需上传即可满速拉取
-    'connections_limit': 500 if USE_SG_GATEWAY else 1000,
-    'connection_speed': 150,
+    'connections_limit': INITIAL_RATE_CFG['connections_limit'],
+    'connection_speed': 250,
     'request_timeout': 10,
     'dht_bootstrap_nodes': DHT_NODES
 })
 try:
     main_settings = {
-        'enable_outgoing_utp': not USE_SG_GATEWAY,
-        'enable_incoming_utp': not USE_SG_GATEWAY,
         'prefer_rc4': False,
-        'max_out_request_queue': 2000,
-        'max_allowed_in_request_queue': 2500,
+        'max_out_request_queue': 4000,
+        'max_allowed_in_request_queue': 500,
+        'request_queue_time': 5,
+        'strict_end_game_mode': False,
         'send_buffer_watermark': 10 * 1024 * 1024,
         'send_buffer_low_watermark': 2 * 1024 * 1024,
         'send_buffer_watermark_factor': 150,
@@ -339,24 +1037,11 @@ try:
         'allow_multiple_connections_per_ip': True
     }
     main_settings.update(INITIAL_RATE_CFG)
-    if USE_SG_GATEWAY:
-        main_settings.update({
-            'announce_ip': SG_PUBLIC_IP,
-            'proxy_type': proxy_type_socks5_pw,
-            'proxy_hostname': SG_PUBLIC_IP,
-            'proxy_port': SG_SOCKS5_PORT,
-            'proxy_username': MASTER_USERNAME,
-            'proxy_password': MASTER_DEFAULT_PASSWORD,
-            'proxy_peer_connections': True,
-            'proxy_tracker_connections': True,
-            'proxy_hostnames': True,
-            'anonymous_mode': False
-        })
     ses.apply_settings(main_settings)
 except Exception:
     pass
 
-# 2. 元数据专用的本地直连全开 DHT/uTP 引擎（持久化节点表，Win10 与 Linux 通用）
+# 2. 元数据专用的本地直连全开 DHT/uTP 引擎
 meta_ses = lt.session({
     'listen_interfaces': f'0.0.0.0:{LOCAL_META_PORT}',
     'enable_dht': True,
@@ -391,6 +1076,9 @@ try:
 except Exception:
     pass
 
+if INITIAL_SG_IP:
+    restart_tunnel_worker(INITIAL_SG_IP)
+
 DEFAULT_TRACKERS = [
     "udp://tracker.opentrackr.org:1337/announce",
     "http://tracker.opentrackr.org:1337/announce",
@@ -416,6 +1104,7 @@ DEFAULT_TRACKERS = [
 
 user_torrents = {}
 hash_owner = {}
+user_cookie_jars = {}
 
 STATE_MAP = {
     0: "排队中",
@@ -427,6 +1116,453 @@ STATE_MAP = {
     6: "分配空间中",
     7: "校验恢复数据"
 }
+
+
+# ====== 真浏览器过 CF 盾引擎（异步 Playwright 独立事件循环） ======
+
+class BrowserRelayManager:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.pw = None
+        self.browser = None
+        self.contexts = {}
+        self.pages = {}
+        self.popup_tabs = {}
+        self.init_lock = None
+        self.worker = threading.Thread(target=self._run_loop, daemon=True)
+        self.worker.start()
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.init_lock = asyncio.Lock()
+        self.loop.run_forever()
+
+    def call(self, coro_func, *args, timeout=35, **kwargs):
+        fut = asyncio.run_coroutine_threadsafe(coro_func(*args, **kwargs), self.loop)
+        try:
+            return fut.result(timeout=timeout)
+        except TimeoutError:
+            fut.cancel()
+            raise TimeoutError("浏览器响应超时")
+
+    async def _ensure_browser(self):
+        if self.browser is not None and self.browser.is_connected():
+            return
+        async with self.init_lock:
+            if self.browser is not None and self.browser.is_connected():
+                return
+            try:
+                from playwright.async_api import async_playwright
+            except ImportError:
+                raise RuntimeError(
+                    "尚未安装 Playwright 真浏览器内核，请点击右上角「调用本地浏览器」直接使用本机浏览器中转访问。"
+                )
+            if self.pw is None:
+                self.pw = await async_playwright().start()
+            launch_args = [
+                '--headless=new',
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--disable-blink-features=AutomationControlled',
+                f'--window-size={BROWSER_VIEW_W},{BROWSER_VIEW_H}'
+            ]
+            try:
+                self.browser = await self.pw.chromium.launch(headless=True, args=launch_args)
+            except Exception:
+                sys_chromium = shutil.which('chromium') or shutil.which('chromium-browser')
+                if sys_chromium:
+                    self.browser = await self.pw.chromium.launch(
+                        executable_path=sys_chromium, headless=True, args=launch_args
+                    )
+                else:
+                    raise
+
+    async def _get_context(self, username):
+        await self._ensure_browser()
+        ctx = self.contexts.get(username)
+        if ctx is None:
+            ctx = await self.browser.new_context(
+                user_agent=CHROME_UA,
+                viewport={'width': BROWSER_VIEW_W, 'height': BROWSER_VIEW_H},
+                locale='zh-CN',
+                ignore_https_errors=True
+            )
+            await ctx.add_init_script(
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                "window.chrome = {runtime: {}};"
+            )
+
+            def on_popup(new_page):
+                new_id = f"cfpop_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
+                self.pages[(username, new_id)] = new_page
+                self.popup_tabs.setdefault(username, []).append({
+                    'tab_id': new_id,
+                    'url': new_page.url or 'about:blank'
+                })
+
+            ctx.on("page", on_popup)
+            self.contexts[username] = ctx
+        return ctx
+
+    async def _get_page(self, username, tab_id):
+        ctx = await self._get_context(username)
+        page = self.pages.get((username, tab_id))
+        if page is None or page.is_closed():
+            page = await ctx.new_page()
+            self.pages[(username, tab_id)] = page
+        return page
+
+    async def _sync_cookies_to_jar(self, username):
+        ctx = self.contexts.get(username)
+        if not ctx:
+            return
+        jar = get_user_cookie_jar(username)
+        try:
+            cookies = await ctx.cookies()
+            for c in cookies:
+                cookie = http.cookiejar.Cookie(
+                    version=0,
+                    name=c['name'],
+                    value=c['value'],
+                    port=None,
+                    port_specified=False,
+                    domain=c['domain'],
+                    domain_specified=True,
+                    domain_initial_dot=c['domain'].startswith('.'),
+                    path=c.get('path', '/'),
+                    path_specified=True,
+                    secure=bool(c.get('secure', False)),
+                    expires=int(c['expires']) if c.get('expires', -1) > 0 else None,
+                    discard=False,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                    rfc2109=False
+                )
+                jar.set_cookie(cookie)
+        except Exception:
+            pass
+
+    async def _open_url(self, username, tab_id, url):
+        page = await self._get_page(username, tab_id)
+        try:
+            await page.goto(url, wait_until='domcontentloaded', timeout=22000)
+        except Exception:
+            pass
+        return await self._snapshot(username, tab_id, page)
+
+    async def _snapshot(self, username, tab_id, page):
+        await self._sync_cookies_to_jar(username)
+        raw_jpg = await page.screenshot(type='jpeg', quality=76)
+        b64_img = base64.b64encode(raw_jpg).decode('ascii')
+        try:
+            title = (await page.title()) or page.url
+        except Exception:
+            title = page.url
+        popups = self.popup_tabs.pop(username, [])
+        return {
+            'image': 'data:image/jpeg;base64,' + b64_img,
+            'url': page.url,
+            'title': title,
+            'popups': popups
+        }
+
+    async def _get_frame(self, username, tab_id):
+        page = await self._get_page(username, tab_id)
+        return await self._snapshot(username, tab_id, page)
+
+    async def _action(self, username, tab_id, payload):
+        page = await self._get_page(username, tab_id)
+        act = payload.get('type', '')
+        if act == 'click':
+            x = max(0, min(BROWSER_VIEW_W - 1, int(payload.get('x', 0))))
+            y = max(0, min(BROWSER_VIEW_H - 1, int(payload.get('y', 0))))
+            await page.mouse.click(x, y)
+            await page.wait_for_timeout(350)
+        elif act == 'wheel':
+            dy = int(payload.get('deltaY', 300))
+            await page.mouse.wheel(0, dy)
+            await page.wait_for_timeout(150)
+        elif act == 'type':
+            txt = str(payload.get('text', ''))
+            if txt:
+                await page.keyboard.type(txt, delay=20)
+            if payload.get('enter'):
+                await page.keyboard.press('Enter')
+                await page.wait_for_timeout(400)
+        elif act == 'key':
+            key = str(payload.get('key', ''))
+            if key:
+                await page.keyboard.press(key)
+                await page.wait_for_timeout(200)
+        elif act == 'back':
+            try:
+                await page.go_back(wait_until='domcontentloaded', timeout=12000)
+            except Exception:
+                pass
+        elif act == 'forward':
+            try:
+                await page.go_forward(wait_until='domcontentloaded', timeout=12000)
+            except Exception:
+                pass
+        elif act == 'reload':
+            try:
+                await page.reload(wait_until='domcontentloaded', timeout=15000)
+            except Exception:
+                pass
+        return await self._snapshot(username, tab_id, page)
+
+    async def _close_tab(self, username, tab_id):
+        page = self.pages.pop((username, tab_id), None)
+        if page and not page.is_closed():
+            try:
+                await page.close()
+            except Exception:
+                pass
+        return True
+
+
+browser_relay = BrowserRelayManager()
+
+
+# ====== 网页中转代理核心（普通轻量模式） ======
+
+def get_user_cookie_jar(username):
+    with data_lock:
+        jar = user_cookie_jars.get(username)
+        if jar is None:
+            jar = http.cookiejar.CookieJar()
+            user_cookie_jars[username] = jar
+        return jar
+
+
+def normalize_proxy_target(raw_url):
+    raw_url = (raw_url or '').strip()
+    if not raw_url:
+        return None
+    if raw_url.startswith('//'):
+        raw_url = 'https:' + raw_url
+    elif not re.match(r'^https?://', raw_url, re.IGNORECASE):
+        if '.' in raw_url.split('/')[0] and ' ' not in raw_url:
+            raw_url = 'https://' + raw_url
+        else:
+            raw_url = 'https://www.google.com/search?q=' + urllib.parse.quote(raw_url)
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme not in ('http', 'https') or not parsed.netloc:
+        return None
+    return raw_url
+
+
+def make_proxy_href(target_url):
+    return '/proxy?url=' + urllib.parse.quote(target_url, safe='')
+
+
+def rewrite_css_urls(css_text, base_url):
+    def _repl(m):
+        quote = m.group(1) or ''
+        raw = m.group(2).strip()
+        if not raw or raw.startswith(('data:', 'blob:', '#', '/proxy?')):
+            return m.group(0)
+        abs_url = urllib.parse.urljoin(base_url, raw)
+        if abs_url.startswith(('http://', 'https://')):
+            return f'url({quote}{make_proxy_href(abs_url)}{quote})'
+        return m.group(0)
+
+    return re.sub(r'url\(\s*(["\']?)(.*?)\1\s*\)', _repl, css_text, flags=re.IGNORECASE)
+
+
+def build_relay_bridge_script(final_url, initial_tab_id=''):
+    safe_url_js = json.dumps(final_url)
+    safe_tab_js = json.dumps(initial_tab_id or '')
+    return f"""<script>
+(function() {{
+    var REAL_URL = {safe_url_js};
+    var INIT_TAB_ID = {safe_tab_js};
+    if (INIT_TAB_ID && !window.name) {{
+        window.name = INIT_TAB_ID;
+    }}
+    var TAB_ID = window.name || INIT_TAB_ID || '';
+
+    function toProxyUrl(rawUrl) {{
+        if (!rawUrl) return rawUrl;
+        var s = String(rawUrl).trim();
+        if (!s || s.startsWith('data:') || s.startsWith('blob:') || s.startsWith('javascript:') || s.startsWith('mailto:') || s.startsWith('tel:') || s.startsWith('#')) {{
+            return s;
+        }}
+        if (s.startsWith(window.location.origin + '/proxy?')) return s;
+        if (s.startsWith('/proxy?')) return s;
+        try {{
+            var abs = new URL(s, REAL_URL).href;
+            if (abs.startsWith('http://') || abs.startsWith('https://')) {{
+                return '/proxy?url=' + encodeURIComponent(abs);
+            }}
+        }} catch (e) {{}}
+        return s;
+    }}
+
+    function notifyParent(payload) {{
+        try {{
+            if (window.parent && window.parent !== window) {{
+                payload.tabId = TAB_ID;
+                window.parent.postMessage(payload, '*');
+            }}
+        }} catch (e) {{}}
+    }}
+
+    notifyParent({{ type: 'relay_nav', url: REAL_URL, title: document.title || REAL_URL }});
+
+    var origOpen = window.open;
+    window.open = function(url, target, features) {{
+        if (url) {{
+            var abs = url;
+            try {{ abs = new URL(String(url), REAL_URL).href; }} catch (e) {{}}
+            notifyParent({{ type: 'relay_open_tab', url: abs }});
+            return null;
+        }}
+        return origOpen ? origOpen.apply(this, arguments) : null;
+    }};
+
+    var origFetch = window.fetch;
+    if (origFetch) {{
+        window.fetch = function(input, init) {{
+            try {{
+                if (typeof input === 'string') {{
+                    input = toProxyUrl(input);
+                }} else if (input && input.url) {{
+                    input = new Request(toProxyUrl(input.url), input);
+                }}
+            }} catch (e) {{}}
+            return origFetch.call(this, input, init);
+        }};
+    }}
+
+    var origXhrOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(method, url) {{
+        try {{
+            arguments[1] = toProxyUrl(url);
+        }} catch (e) {{}}
+        return origXhrOpen.apply(this, arguments);
+    }};
+
+    document.addEventListener('click', function(e) {{
+        var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!a) return;
+        var rawHref = a.getAttribute('href') || '';
+        if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) return;
+        var target = (a.getAttribute('target') || '').toLowerCase();
+        var openNew = (target === '_blank' || e.ctrlKey || e.metaKey || e.button === 1);
+        var realTarget = rawHref;
+        if (rawHref.startsWith('/proxy?url=')) {{
+            try {{
+                realTarget = decodeURIComponent(rawHref.slice('/proxy?url='.length).split('&')[0]);
+            }} catch (err) {{}}
+        }} else {{
+            try {{ realTarget = new URL(rawHref, REAL_URL).href; }} catch (err) {{}}
+        }}
+        if (openNew) {{
+            e.preventDefault();
+            e.stopPropagation();
+            notifyParent({{ type: 'relay_open_tab', url: realTarget }});
+        }}
+    }}, true);
+
+    document.addEventListener('submit', function(e) {{
+        var form = e.target;
+        if (!form || form.tagName !== 'FORM') return;
+        var method = (form.getAttribute('method') || 'GET').toUpperCase();
+        var rawAction = form.getAttribute('action') || REAL_URL;
+        var realAction = rawAction;
+        if (rawAction.startsWith('/proxy?url=')) {{
+            try {{
+                realAction = decodeURIComponent(rawAction.slice('/proxy?url='.length).split('&')[0]);
+            }} catch (err) {{}}
+        }} else {{
+            try {{ realAction = new URL(rawAction, REAL_URL).href; }} catch (err) {{}}
+        }}
+        if (method === 'GET') {{
+            e.preventDefault();
+            var fd = new FormData(form);
+            var u = new URL(realAction);
+            fd.forEach(function(val, key) {{
+                if (typeof val === 'string') u.searchParams.append(key, val);
+            }});
+            window.location.href = '/proxy?url=' + encodeURIComponent(u.href);
+        }} else {{
+            form.setAttribute('action', '/proxy?url=' + encodeURIComponent(realAction));
+        }}
+    }}, true);
+
+    window.addEventListener('DOMContentLoaded', function() {{
+        notifyParent({{ type: 'relay_nav', url: REAL_URL, title: document.title || REAL_URL }});
+        var titleEl = document.querySelector('title');
+        if (titleEl && window.MutationObserver) {{
+            new MutationObserver(function() {{
+                notifyParent({{ type: 'relay_title', title: document.title || REAL_URL }});
+            }}).observe(titleEl, {{ childList: true, characterData: true, subtree: true }});
+        }}
+    }});
+    window.addEventListener('load', function() {{
+        notifyParent({{ type: 'relay_nav', url: REAL_URL, title: document.title || REAL_URL }});
+    }});
+}})();
+</script>"""
+
+
+def rewrite_html_document(html_text, final_url, initial_tab_id=''):
+    html_text = re.sub(r'<base\b[^>]*>', '', html_text, flags=re.IGNORECASE)
+
+    def _attr_repl(m):
+        attr = m.group(1)
+        quote = m.group(2)
+        val = m.group(3).strip()
+        if not val or val.startswith(('data:', 'blob:', 'javascript:', 'mailto:', 'tel:', '#', '/proxy?')):
+            return m.group(0)
+        abs_url = urllib.parse.urljoin(final_url, val)
+        if abs_url.startswith(('http://', 'https://')):
+            return f'{attr}={quote}{make_proxy_href(abs_url)}{quote}'
+        return m.group(0)
+
+    html_text = re.sub(
+        r'\b(href|src|action|poster|data-src)\s*=\s*(["\'])(.*?)\2',
+        _attr_repl,
+        html_text,
+        flags=re.IGNORECASE | re.DOTALL
+    )
+
+    def _srcset_repl(m):
+        attr = m.group(1)
+        quote = m.group(2)
+        val = m.group(3)
+        parts = []
+        for item in val.split(','):
+            seg = item.strip()
+            if not seg:
+                continue
+            tokens = seg.split()
+            u = tokens[0]
+            if u and not u.startswith(('data:', 'blob:', '/proxy?')):
+                abs_u = urllib.parse.urljoin(final_url, u)
+                if abs_u.startswith(('http://', 'https://')):
+                    tokens[0] = make_proxy_href(abs_u)
+            parts.append(' '.join(tokens))
+        return f'{attr}={quote}{", ".join(parts)}{quote}'
+
+    html_text = re.sub(
+        r'\b(srcset|data-srcset)\s*=\s*(["\'])(.*?)\2',
+        _srcset_repl,
+        html_text,
+        flags=re.IGNORECASE | re.DOTALL
+    )
+
+    html_text = rewrite_css_urls(html_text, final_url)
+
+    bridge = build_relay_bridge_script(final_url, initial_tab_id)
+    if re.search(r'<head\b[^>]*>', html_text, flags=re.IGNORECASE):
+        html_text = re.sub(r'(<head\b[^>]*>)', r'\1' + bridge, html_text, count=1, flags=re.IGNORECASE)
+    else:
+        html_text = bridge + html_text
+    return html_text
 
 
 # ====== 多路并发云端种子缓存秒解析 ======
@@ -457,7 +1593,7 @@ def _fetch_cache_direct(host, path):
         ctx.verify_mode = ssl.CERT_NONE
         req = urllib.request.Request(
             f"https://{host}{path}",
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            headers={"User-Agent": CHROME_UA}
         )
         with urllib.request.urlopen(req, timeout=2.5, context=ctx) as resp:
             if resp.status == 200:
@@ -470,12 +1606,12 @@ def _fetch_cache_direct(host, path):
     return None
 
 
-def _fetch_cache_via_sg(host, path):
-    if not USE_SG_GATEWAY:
+def _fetch_cache_via_sg(sg_ip, host, path):
+    if not sg_ip:
         return None
     sock = None
     try:
-        sock = socket.create_connection((SG_PUBLIC_IP, SG_SOCKS5_PORT), timeout=3)
+        sock = socket.create_connection((sg_ip, SG_SOCKS5_PORT), timeout=3)
         sock.settimeout(3)
         sock.sendall(b'\x05\x01\x02')
         if recv_exact(sock, 2) != b'\x05\x02':
@@ -511,7 +1647,7 @@ def _fetch_cache_via_sg(host, path):
         req = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {host}\r\n"
-            f"User-Agent: Mozilla/5.0\r\n"
+            f"User-Agent: {CHROME_UA}\r\n"
             f"Accept: */*\r\n"
             f"Connection: close\r\n\r\n"
         ).encode('utf-8')
@@ -549,22 +1685,23 @@ def _fetch_cache_via_sg(host, path):
 
 
 def fetch_torrent_cache_parallel(info_hash_hex):
-    """本地直连 + 新加坡代理多路并发秒拉种子结构，谁先返回用谁"""
+    """本地直连 + 中转代理多路并发秒拉种子结构，谁先返回用谁"""
     if not re.match(r'^[0-9a-fA-F]{40}$', info_hash_hex):
         return None
+    sg_ip = get_current_sg_ip()
     h_upper = info_hash_hex.upper()
     mirrors = [
         ("itorrents.org", f"/torrent/{h_upper}.torrent"),
         ("btcache.me", f"/torrent/{h_upper}"),
         ("torrage.info", f"/torrent.php?h={h_upper}")
     ]
-    workers = 6 if USE_SG_GATEWAY else 3
+    workers = 6 if sg_ip else 3
     executor = ThreadPoolExecutor(max_workers=workers)
     futures = []
     for host, path in mirrors:
         futures.append(executor.submit(_fetch_cache_direct, host, path))
-        if USE_SG_GATEWAY:
-            futures.append(executor.submit(_fetch_cache_via_sg, host, path))
+        if sg_ip:
+            futures.append(executor.submit(_fetch_cache_via_sg, sg_ip, host, path))
 
     try:
         for fut in as_completed(futures, timeout=3.2):
@@ -578,10 +1715,17 @@ def fetch_torrent_cache_parallel(info_hash_hex):
     return None
 
 
-# ====== 用户与路径隔离管理 ======
+# ====== 用户与路径隔离管理（无账号位数及密码复杂度限制） ======
 
 def is_valid_username(username):
-    return bool(re.match(r'^[a-zA-Z0-9_-]{2,24}$', username or ''))
+    if not username or not isinstance(username, str):
+        return False
+    u = username.strip()
+    if not u or u in ('.', '..'):
+        return False
+    if any(ch in u for ch in ('/', '\\', '\x00')):
+        return False
+    return True
 
 
 def load_users():
@@ -618,6 +1762,8 @@ def ensure_master_user():
 
 
 def get_user_download_dir(username):
+    if not is_valid_username(username):
+        raise ValueError("Invalid username")
     path = os.path.abspath(os.path.join(DOWNLOAD_DIR, username))
     if os.path.commonpath([DOWNLOAD_DIR, path]) != DOWNLOAD_DIR:
         raise ValueError("Invalid username path")
@@ -626,6 +1772,8 @@ def get_user_download_dir(username):
 
 
 def get_user_tasks_file(username):
+    if not is_valid_username(username):
+        raise ValueError("Invalid username")
     path = os.path.abspath(os.path.join(USER_DATA_DIR, f"tasks_{username}.json"))
     if os.path.commonpath([USER_DATA_DIR, path]) != USER_DATA_DIR:
         raise ValueError("Invalid tasks file path")
@@ -861,7 +2009,7 @@ threading.Thread(target=auto_stop_seeding_worker, daemon=True).start()
 
 @app.before_request
 def require_login():
-    if request.endpoint in ('login', 'static'):
+    if request.endpoint in ('login', 'register', 'static'):
         return
 
     users = load_users()
@@ -870,6 +2018,7 @@ def require_login():
     if sess_user and sess_user in users:
         g.current_user = sess_user
         g.is_admin = (sess_user == MASTER_USERNAME)
+        authorize_client_ip(get_client_real_ip())
         return
 
     q_user = request.args.get('u', '')
@@ -879,6 +2028,7 @@ def require_login():
         if expected_token and hmac.compare_digest(q_token, expected_token):
             g.current_user = q_user
             g.is_admin = (q_user == MASTER_USERNAME)
+            authorize_client_ip(get_client_real_ip())
             return
 
     auth = request.authorization
@@ -887,6 +2037,7 @@ def require_login():
         if expected_pwd and hmac.compare_digest(auth.password, expected_pwd):
             g.current_user = auth.username
             g.is_admin = (auth.username == MASTER_USERNAME)
+            authorize_client_ip(get_client_real_ip())
             return
 
     session.pop('username', None)
@@ -901,28 +2052,55 @@ LOGIN_TEMPLATE = r"""
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>登录 - VPS 云下载</title>
+    <title>登录 / 注册 - VPS 云下载与网页中转</title>
     <style>
         body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; background: #f0f2f5; color: #333; }
-        .login-box { background: white; padding: 32px; border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); width: 100%; max-width: 350px; }
-        h2 { margin-top: 0; text-align: center; font-size: 20px; margin-bottom: 18px; }
-        input[type="text"], input[type="password"] { width: 100%; padding: 12px; margin: 8px 0; border: 1px solid #d9d9d9; border-radius: 6px; box-sizing: border-box; font-size: 14px; }
+        .login-box { background: white; padding: 30px; border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.08); width: 100%; max-width: 360px; }
+        h2 { margin-top: 0; text-align: center; font-size: 19px; margin-bottom: 16px; }
+        .auth-tabs { display: flex; border-bottom: 1px solid #f0f0f0; margin-bottom: 16px; }
+        .auth-tab { flex: 1; text-align: center; padding: 10px 0; cursor: pointer; font-size: 14px; color: #666; border-bottom: 2px solid transparent; transition: all 0.15s; }
+        .auth-tab.active { color: #1677ff; font-weight: 600; border-bottom-color: #1677ff; }
+        input[type="text"], input[type="password"] { width: 100%; padding: 11px 12px; margin: 8px 0; border: 1px solid #d9d9d9; border-radius: 6px; box-sizing: border-box; font-size: 14px; }
         input:focus { border-color: #1677ff; outline: none; }
-        button { width: 100%; padding: 12px; margin-top: 12px; border: none; border-radius: 6px; background: #1677ff; color: white; font-size: 15px; cursor: pointer; }
+        button { width: 100%; padding: 11px; margin-top: 12px; border: none; border-radius: 6px; background: #1677ff; color: white; font-size: 15px; cursor: pointer; }
         button:hover { background: #0958d9; }
-        .error { color: #ff4d4f; font-size: 13px; text-align: center; margin-bottom: 10px; }
+        button.reg-btn { background: #52c41a; }
+        button.reg-btn:hover { background: #389e0d; }
+        .error { color: #ff4d4f; font-size: 13px; text-align: center; margin-bottom: 10px; background: #fff2f0; border: 1px solid #ffccc7; padding: 6px 10px; border-radius: 6px; }
+        .tip { font-size: 12px; color: #8c8c8c; text-align: center; margin-top: 10px; }
     </style>
 </head>
 <body>
     <div class="login-box">
-        <h2>VPS 离线下载登录</h2>
+        <h2>VPS 离线下载 & 网页中转</h2>
+        <div class="auth-tabs">
+            <div class="auth-tab {{ 'active' if mode != 'register' else '' }}" id="tabLogin" onclick="switchAuthTab('login')">账号登录</div>
+            <div class="auth-tab {{ 'active' if mode == 'register' else '' }}" id="tabRegister" onclick="switchAuthTab('register')">注册账号</div>
+        </div>
         {% if error %}<div class="error">{{ error }}</div>{% endif %}
-        <form method="POST">
+
+        <form method="POST" action="/login" id="loginForm" style="display: {{ 'none' if mode == 'register' else 'block' }};">
             <input type="text" name="username" placeholder="请输入账号" autofocus required>
             <input type="password" name="password" placeholder="请输入密码" required>
             <button type="submit">登录</button>
         </form>
+
+        <form method="POST" action="/register" id="registerForm" style="display: {{ 'block' if mode == 'register' else 'none' }};">
+            <input type="text" name="username" placeholder="输入新账号（无位数限制）" required>
+            <input type="password" name="password" placeholder="输入密码（无格式要求）" required>
+            <button type="submit" class="reg-btn">立即注册并登录</button>
+            <div class="tip">免邮箱验证 · 每个账号拥有独立下载目录与任务列表</div>
+        </form>
     </div>
+    <script>
+        function switchAuthTab(mode) {
+            const isReg = (mode === 'register');
+            document.getElementById('tabLogin').classList.toggle('active', !isReg);
+            document.getElementById('tabRegister').classList.toggle('active', isReg);
+            document.getElementById('loginForm').style.display = isReg ? 'none' : 'block';
+            document.getElementById('registerForm').style.display = isReg ? 'block' : 'none';
+        }
+    </script>
 </body>
 </html>
 """
@@ -933,21 +2111,28 @@ HTML_TEMPLATE = r"""
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VPS 离线下载控制台</title>
+    <title>VPS 离线下载 & 网页中转控制台</title>
     <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 980px; margin: 24px auto; padding: 0 18px; background: #f0f2f5; color: #1f1f1f; }
-        .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; flex-wrap: wrap; gap: 10px; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 1200px; margin: 20px auto; padding: 0 18px; background: #f0f2f5; color: #1f1f1f; }
+        .top-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; flex-wrap: wrap; gap: 10px; }
         .top-bar h2 { margin: 0; font-size: 20px; }
-        .user-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+        .user-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
         .user-tag { background: #e6f4ff; color: #0958d9; border: 1px solid #91caff; padding: 4px 10px; border-radius: 6px; font-size: 13px; font-weight: 500; }
         .gw-tag { background: #f6ffed; color: #389e0d; border: 1px solid #b7eb8f; padding: 4px 10px; border-radius: 6px; font-size: 12px; }
-        .limit-box { display: inline-flex; align-items: center; gap: 6px; background: #fff; border: 1px solid #d9d9d9; padding: 3px 8px; border-radius: 6px; font-size: 12px; color: #595959; }
-        .limit-box input { width: 64px; padding: 3px 6px; border: 1px solid #d9d9d9; border-radius: 4px; font-size: 12px; outline: none; }
+        .limit-box { display: inline-flex; align-items: center; gap: 5px; background: #fff; border: 1px solid #d9d9d9; padding: 3px 8px; border-radius: 6px; font-size: 12px; color: #595959; }
+        .limit-box input { padding: 3px 6px; border: 1px solid #d9d9d9; border-radius: 4px; font-size: 12px; outline: none; }
         .limit-box input:focus { border-color: #1677ff; }
+
+        .mode-tabs { display: flex; gap: 8px; margin-bottom: 16px; border-bottom: 2px solid #e6e8eb; padding-bottom: 10px; flex-wrap: wrap; }
+        .mode-tab { padding: 8px 18px; border-radius: 8px; background: white; color: #595959; border: 1px solid #d9d9d9; font-size: 14px; font-weight: 500; cursor: pointer; transition: all 0.15s; }
+        .mode-tab:hover { color: #1677ff; border-color: #91caff; background: #fafafa; }
+        .mode-tab.active { background: #1677ff; color: white; border-color: #1677ff; }
+
         h3 { margin: 0 0 14px 0; font-size: 16px; }
         .card { background: white; padding: 18px; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,0.05); margin-bottom: 18px; }
         .input-group { display: flex; gap: 10px; flex-wrap: wrap; }
-        input[type="text"], input[type="password"] { flex: 1; min-width: 140px; padding: 10px 14px; border: 1px solid #d9d9d9; border-radius: 6px; font-size: 14px; outline: none; }
+        input[type="text"], input[type="password"], input[type="number"] { padding: 9px 12px; border: 1px solid #d9d9d9; border-radius: 6px; font-size: 14px; outline: none; }
+        .input-group input { flex: 1; min-width: 140px; }
         input:focus { border-color: #1677ff; }
         select { padding: 6px 10px; border: 1px solid #d9d9d9; border-radius: 6px; font-size: 13px; background: white; }
         button { padding: 8px 16px; border: none; border-radius: 6px; background: #1677ff; color: white; cursor: pointer; font-size: 13px; transition: background 0.15s; }
@@ -991,6 +2176,41 @@ HTML_TEMPLATE = r"""
         a.btn-link { text-decoration: none; display: inline-block; padding: 5px 10px; font-size: 12px; border-radius: 6px; background: #52c41a; color: white; }
         a.btn-link:hover { background: #389e0d; }
 
+        /* 网页中转多标签页浏览器样式 */
+        .relay-shell { background: white; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,0.06); overflow: hidden; display: flex; flex-direction: column; border: 1px solid #e6e8eb; }
+        .browser-tabbar { display: flex; align-items: center; background: #e8ecf1; padding: 6px 8px 0 8px; gap: 4px; overflow-x: auto; user-select: none; }
+        .browser-tabbar::-webkit-scrollbar { height: 4px; }
+        .browser-tabbar::-webkit-scrollbar-thumb { background: #c1c7d0; border-radius: 2px; }
+        .b-tab { display: inline-flex; align-items: center; gap: 6px; max-width: 210px; min-width: 110px; padding: 7px 10px; background: #dde2e8; color: #4a5568; border-radius: 8px 8px 0 0; font-size: 12px; cursor: pointer; transition: background 0.12s; flex-shrink: 0; }
+        .b-tab:hover { background: #eef1f5; }
+        .b-tab.active { background: #ffffff; color: #1f1f1f; font-weight: 600; box-shadow: 0 -1px 4px rgba(0,0,0,0.05); }
+        .b-tab-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .b-tab-close { width: 16px; height: 16px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; color: #718096; line-height: 1; }
+        .b-tab-close:hover { background: #ff4d4f; color: #fff; }
+        .b-tab-add { width: 28px; height: 28px; border-radius: 6px; background: transparent; color: #4a5568; font-size: 18px; padding: 0; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; margin-bottom: 4px; }
+        .b-tab-add:hover { background: #d5dce4; color: #1f1f1f; }
+
+        .browser-navbar { display: flex; align-items: center; gap: 6px; padding: 8px 10px; background: #ffffff; border-bottom: 1px solid #f0f0f0; flex-wrap: wrap; }
+        .nav-icon-btn { padding: 6px 10px; background: #f5f7fa; color: #333; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 13px; }
+        .nav-icon-btn:hover { background: #e6f4ff; color: #1677ff; border-color: #91caff; }
+        .browser-url-input { flex: 1; min-width: 180px; padding: 7px 12px; border: 1px solid #d9d9d9; border-radius: 20px; font-size: 13px; background: #f8fafc; outline: none; }
+        .browser-url-input:focus { background: #fff; border-color: #1677ff; }
+
+        .cf-input-bar { display: none; align-items: center; gap: 8px; padding: 6px 12px; background: #f0f7ff; border-bottom: 1px solid #bae0ff; font-size: 12px; flex-wrap: wrap; }
+        .cf-input-bar.show { display: flex; }
+        .cf-input-bar input { flex: 1; min-width: 180px; padding: 5px 10px; font-size: 13px; border: 1px solid #91caff; border-radius: 5px; }
+
+        .browser-viewport { position: relative; width: 100%; height: 74vh; min-height: 520px; background: #ffffff; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+        .relay-frame { width: 100%; height: 100%; border: none; display: none; background: #fff; }
+        .relay-frame.active { display: block; }
+        .cf-live-screen { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; display: none; cursor: pointer; background: #1e1e1e; outline: none; }
+        .cf-live-screen.active { display: block; }
+        .relay-start-page { display: none; padding: 42px 24px; text-align: center; width: 100%; height: 100%; box-sizing: border-box; overflow-y: auto; background: #fafbfc; }
+        .relay-start-page.active { display: block; }
+        .quick-sites { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; max-width: 720px; margin: 22px auto 0; }
+        .site-chip { padding: 10px 18px; background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px; color: #1f1f1f; cursor: pointer; box-shadow: 0 1px 3px rgba(0,0,0,0.03); transition: all 0.15s; }
+        .site-chip:hover { border-color: #1677ff; color: #1677ff; transform: translateY(-1px); }
+
         .modal-overlay { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 1000; justify-content: center; align-items: center; padding: 16px; }
         .modal-overlay.show { display: flex; }
         .modal-box { background: white; border-radius: 10px; width: 100%; max-width: 780px; max-height: 86vh; display: flex; flex-direction: column; box-shadow: 0 8px 28px rgba(0,0,0,0.2); }
@@ -1004,26 +2224,41 @@ HTML_TEMPLATE = r"""
         .spinner-box { text-align: center; padding: 40px 20px; color: #595959; }
         .spinner { width: 32px; height: 32px; border: 3px solid #e6f4ff; border-top-color: #1677ff; border-radius: 50%; animation: spin 0.8s linear infinite; margin: 0 auto 14px; }
         @keyframes spin { to { transform: rotate(360deg); } }
+
+        .form-grid { display: grid; grid-template-columns: 95px 1fr; gap: 10px 12px; align-items: center; }
+        .form-grid label { font-size: 13px; color: #595959; text-align: right; }
+        .log-pre { background: #1e1e1e; color: #d4d4d4; padding: 12px; border-radius: 6px; font-family: monospace; font-size: 12px; max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; margin-top: 10px; }
+        .cmd-box { background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 10px 12px; font-family: monospace; font-size: 12px; word-break: break-all; color: #24292f; margin: 8px 0; }
+        .section-title { font-weight: 600; font-size: 13px; margin: 14px 0 6px 0; color: #1f1f1f; }
     </style>
 </head>
 <body>
     <div class="top-bar">
-        <h2>VPS 离线下载控制台</h2>
+        <h2>VPS 离线下载 & 网页中转控制台</h2>
         <div class="user-bar">
-            {% if sg_ip %}
-            <span class="gw-tag">新加坡网关出口: {{ sg_ip }}</span>
-            {% else %}
-            <span class="gw-tag">本机直连模式</span>
-            {% endif %}
+            <span class="gw-tag" id="gwStatusBadge">
+                {% if sg_ip %}中转网关出口: {{ sg_ip }}{% else %}本机直连模式{% endif %}
+            </span>
+
             {% if is_admin %}
-            <div class="limit-box" title="省流量上传限速（0.2 ≈ 200KB/s ≈ 1.6Mbps，填 0 不限速）">
+            <div class="limit-box" title="输入中转VPS IP；留空点确定切回直连">
+                <span>隧道IP:</span>
+                <input type="text" id="sgIpInput" style="width: 132px;" value="{{ sg_ip }}" placeholder="留空=直连模式"
+                       onkeydown="if(event.key==='Enter') confirmTunnelIp(document.getElementById('btnTunnelConfirm'))">
+                <button class="sm" id="btnTunnelConfirm" style="padding:3px 8px;" onclick="confirmTunnelIp(this)">1.确定</button>
+                <button class="outline sm" id="btnTunnelInstall" style="padding:3px 8px;" onclick="openTunnelInstallModal()">2.安装</button>
+                <button class="success sm" id="btnTunnelTest" style="padding:3px 8px;" onclick="testTunnelIp(this)">3.测试</button>
+            </div>
+
+            <div class="limit-box" title="省流量上传限速（纯TCP隔离模式，填 0 不限速）">
                 <span>上传限速:</span>
-                <input type="number" id="uploadLimitInput" min="0" step="0.1" value="{{ upload_limit_mb }}"
+                <input type="number" id="uploadLimitInput" style="width: 58px;" min="0" step="0.1" value="{{ upload_limit_mb }}"
                        onkeydown="if(event.key==='Enter') saveUploadLimit(document.getElementById('saveUploadLimitBtn'))">
                 <span>MB/s</span>
                 <button class="outline sm" id="saveUploadLimitBtn" style="padding:3px 8px;" onclick="saveUploadLimit(this)">保存</button>
             </div>
             {% endif %}
+
             <span class="user-tag">当前账号: {{ username }}{% if is_admin %} (主账号){% endif %}</span>
             {% if is_admin %}
             <button class="outline sm" onclick="openAdminModal()">账号管理</button>
@@ -1032,45 +2267,148 @@ HTML_TEMPLATE = r"""
         </div>
     </div>
 
-    <div class="card" id="dropCard">
-        <div class="input-group">
-            <input type="text" id="magnetInput" placeholder="粘贴 magnet:?xt=... / 40位哈希值，或直接将 .torrent 种子文件拖入此处"
-                   onkeydown="if(event.key==='Enter') parseMagnet()">
-            <button id="parseBtn" onclick="parseMagnet()">新建任务</button>
-            <button class="outline" onclick="document.getElementById('torrentFileInput').click()">上传 .torrent</button>
-            <input type="file" id="torrentFileInput" accept=".torrent" style="display:none;" onchange="uploadTorrentFile(this)">
+    <div class="mode-tabs">
+        <button class="mode-tab active" id="tabBtnBt" onclick="switchMainMode('bt')">📥 BT 离线下载</button>
+        <button class="mode-tab" id="tabBtnRelay" onclick="switchMainMode('relay')">🌐 网页中转 (多标签页)</button>
+        <button class="mode-tab" style="border-color:#52c41a;color:#389e0d;" onclick="openLocalBrowserModal()">🖥️ 调用本地浏览器中转</button>
+    </div>
+
+    <!-- 模式一：BT 离线下载 -->
+    <div id="btWorkspace">
+        <div class="card" id="dropCard">
+            <div class="input-group">
+                <input type="text" id="magnetInput" placeholder="粘贴 magnet:?xt=... / 40位哈希值，或直接将 .torrent 种子文件拖入此处"
+                       onkeydown="if(event.key==='Enter') parseMagnet()">
+                <button id="parseBtn" onclick="parseMagnet()">新建任务</button>
+                <button class="outline" onclick="document.getElementById('torrentFileInput').click()">上传 .torrent</button>
+                <input type="file" id="torrentFileInput" accept=".torrent" style="display:none;" onchange="uploadTorrentFile(this)">
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="panel-header">
+                <h3>我的下载任务 <span style="font-size:12px;color:#8c8c8c;font-weight:normal;">(独立 JSON 隔离存储，点击任务查看文件，下完自动停止上传)</span></h3>
+            </div>
+            <div id="taskList"><p style="color:#999;font-size:13px;">加载中...</p></div>
+        </div>
+
+        <div class="card" id="taskDetailCard" style="display:none;">
+            <div class="panel-header">
+                <h3 id="detailTitle" style="word-break:break-all;">任务文件</h3>
+                <label style="font-size:13px; color:#595959; cursor:pointer;">
+                    <input type="checkbox" id="onlyCompletedCb" checked onchange="renderTaskFiles()"> 仅显示已下载完成 (100%)
+                </label>
+            </div>
+            <div class="tip-bar">
+                ⚡ <b>提速提示：</b>已支持 HTTP Range 多线程分片直链！外网设备提取请点<b>「复制链接」</b>粘贴到 <b>IDM / 迅雷</b> 多线程下载；若当前就在本机桌面，点<b>「打开文件夹」</b>可直接访问本地硬盘文件。
+            </div>
+            <div class="toolbar">
+                <label style="cursor:pointer; font-size:13px; margin-right:6px;">
+                    <input type="checkbox" id="selectAllFiles" onchange="toggleSelectAllFiles(this)"> 全选
+                </label>
+                <button class="outline sm" id="copySelectedBtn" onclick="copySelectedLinks(this)">复制选中链接</button>
+                <button class="success sm" onclick="downloadSelectedZip()">打包提取选中 (ZIP)</button>
+                <button class="danger sm" onclick="deleteSelectedTaskFiles()">删除选中文件</button>
+                <button class="secondary sm" onclick="loadTaskDetail(activeTaskHash)">刷新</button>
+            </div>
+            <div id="taskFileList"></div>
         </div>
     </div>
 
-    <div class="card">
-        <div class="panel-header">
-            <h3>我的下载任务 <span style="font-size:12px;color:#8c8c8c;font-weight:normal;">(独立 JSON 隔离存储，点击任务查看文件，下完自动停止上传)</span></h3>
+    <!-- 模式二：网页版中转（多标签页 + 过CF盾真浏览器） -->
+    <div id="relayWorkspace" style="display:none;">
+        <div class="relay-shell">
+            <div class="browser-tabbar" id="browserTabBar">
+                <button class="b-tab-add" title="新建标签页" onclick="createRelayTab('', true)">+</button>
+            </div>
+            <div class="browser-navbar">
+                <button class="nav-icon-btn" title="后退" onclick="relayGoBack()">←</button>
+                <button class="nav-icon-btn" title="前进" onclick="relayGoForward()">→</button>
+                <button class="nav-icon-btn" title="刷新当前标签页" onclick="relayReload()">↻</button>
+                <button class="nav-icon-btn" title="新建标签页" onclick="createRelayTab('', true)">+</button>
+                <input type="text" class="browser-url-input" id="relayUrlInput"
+                       placeholder="输入网址（遇到 Cloudflare 五秒盾网站请点右侧「调用本地浏览器」）..."
+                       onkeydown="if(event.key==='Enter') navigateActiveTab()">
+                <button onclick="navigateActiveTab()">访问</button>
+                <button class="outline" onclick="openUrlInNewTabFromBar()">新标签打开</button>
+                <button class="success" title="调用你本机真实 Chrome/Edge 走 VPS 代理访问，100% 过 Cloudflare 盾" onclick="openLocalBrowserModal()">🖥️ 调用本地浏览器</button>
+                <button class="secondary" id="cfModeToggleBtn" title="使用 VPS 后台 Chromium 画面模式" onclick="toggleCfShieldMode()">🛡️ 后台浏览器: 关</button>
+                <button class="outline" title="把当前地址栏的直链文件下载保存到 VPS 磁盘" onclick="saveCurrentRelayUrlToVps(this)">转存到VPS</button>
+            </div>
+
+            <!-- 后台浏览器模式文字输入辅助栏 -->
+            <div class="cf-input-bar" id="cfInputBar">
+                <span style="color:#0958d9;font-weight:500;">后台浏览器交互：</span>
+                <input type="text" id="cfTypeInput" placeholder="先点击下方画面中的输入框，再在此输入文字并回车..."
+                       onkeydown="if(event.key==='Enter') sendCfText(true)">
+                <button class="sm" onclick="sendCfText(false)">输入文字</button>
+                <button class="success sm" onclick="sendCfText(true)">输入并回车</button>
+                <button class="outline sm" onclick="sendCfKey('Backspace')">退格</button>
+                <button class="outline sm" onclick="sendCfKey('Escape')">ESC</button>
+            </div>
+
+            <div class="browser-viewport" id="browserViewport">
+                <img id="cfLiveScreen" class="cf-live-screen" tabindex="0" alt="VPS 后台浏览器画面"
+                     onclick="handleCfScreenClick(event)"
+                     onwheel="handleCfScreenWheel(event)"
+                     onkeydown="handleCfScreenKeydown(event)">
+
+                <div class="relay-start-page" id="relayStartPage">
+                    <h3 style="font-size:18px; margin-bottom:8px;">🌐 VPS 网页版中转浏览器</h3>
+                    <p style="color:#666; font-size:13px; margin:0 0 8px 0;">普通网页可直接在标签页中打开；遇到 <b>Cloudflare 五秒盾 / 人机验证</b> 站点，请点击上方 <b>「🖥️ 调用本地浏览器」</b>，直接用本机真浏览器中转访问。</p>
+                    <div class="quick-sites">
+                        <div class="site-chip" onclick="openLocalBrowserModal('https://sis001.com/forum/index.php')">🖥️ 本地浏览器打开 SiS001</div>
+                        <div class="site-chip" onclick="navigateActiveTab('https://www.google.com')">🔍 Google 搜索</div>
+                        <div class="site-chip" onclick="navigateActiveTab('https://github.com')">🐙 GitHub</div>
+                        <div class="site-chip" onclick="navigateActiveTab('https://duckduckgo.com')">🦆 DuckDuckGo</div>
+                        <div class="site-chip" onclick="navigateActiveTab('https://httpbin.org/ip')">🛰️ 检测 VPS 出口 IP</div>
+                    </div>
+                </div>
+            </div>
         </div>
-        <div id="taskList"><p style="color:#999;font-size:13px;">加载中...</p></div>
     </div>
 
-    <div class="card" id="taskDetailCard" style="display:none;">
-        <div class="panel-header">
-            <h3 id="detailTitle" style="word-break:break-all;">任务文件</h3>
-            <label style="font-size:13px; color:#595959; cursor:pointer;">
-                <input type="checkbox" id="onlyCompletedCb" checked onchange="renderTaskFiles()"> 仅显示已下载完成 (100%)
-            </label>
+    <!-- 调用本地浏览器中转弹窗 -->
+    <div class="modal-overlay" id="localBrowserModal">
+        <div class="modal-box" style="max-width: 660px;">
+            <div class="modal-header">
+                <h3>🖥️ 调用本地浏览器中转访问（100% 过 Cloudflare 盾）</h3>
+                <button class="secondary sm" onclick="document.getElementById('localBrowserModal').classList.remove('show')">关闭</button>
+            </div>
+            <div class="modal-body">
+                <div class="tip-bar" id="localProxyAuthTip" style="margin-bottom:10px;">
+                    正在授权你当前电脑 IP 免密连接 VPS 中转端口...
+                </div>
+
+                <div class="input-group" style="margin-bottom:12px;">
+                    <input type="text" id="localBrowserTargetUrl" placeholder="输入要打开的目标网址（如 https://sis001.com/forum/index.php）"
+                           oninput="refreshLocalBrowserCommands()">
+                    <button class="success" onclick="downloadWinBatLauncher()">下载 Win 一键启动脚本 (.bat)</button>
+                </div>
+
+                <div class="section-title">方式一：Windows 一键启动（按 Win + R 粘贴回车，自动打开独立 Chrome/Edge 窗口）</div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <div class="cmd-box" id="winRunCmdBox" style="flex:1;margin:0;"></div>
+                    <button class="outline sm" onclick="copyTextToClipboard(document.getElementById('winRunCmdBox').textContent, this, '复制命令')">复制命令</button>
+                </div>
+
+                <div class="section-title">方式二：macOS 终端一键启动（打开「终端」粘贴回车）</div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <div class="cmd-box" id="macRunCmdBox" style="flex:1;margin:0;"></div>
+                    <button class="outline sm" onclick="copyTextToClipboard(document.getElementById('macRunCmdBox').textContent, this, '复制命令')">复制命令</button>
+                </div>
+
+                <div class="section-title">方式三：浏览器扩展 / 代理客户端手动参数（ZeroOmega / SwitchyOmega / Clash）</div>
+                <div class="cmd-box" id="manualProxyInfoBox" style="margin:0;"></div>
+            </div>
+            <div class="modal-footer">
+                <span style="font-size:12px;color:#8c8c8c;">独立浏览器进程隔离，关闭窗口即退出中转，不影响本地正常上网</span>
+                <button onclick="document.getElementById('localBrowserModal').classList.remove('show')">完成</button>
+            </div>
         </div>
-        <div class="tip-bar">
-            ⚡ <b>提速提示：</b>已支持 HTTP Range 多线程分片直链！外网设备提取请点<b>「复制链接」</b>粘贴到 <b>IDM / 迅雷</b> 多线程下载；若当前就在本机桌面，点<b>「打开文件夹」</b>可直接访问本地硬盘文件。
-        </div>
-        <div class="toolbar">
-            <label style="cursor:pointer; font-size:13px; margin-right:6px;">
-                <input type="checkbox" id="selectAllFiles" onchange="toggleSelectAllFiles(this)"> 全选
-            </label>
-            <button class="outline sm" id="copySelectedBtn" onclick="copySelectedLinks(this)">复制选中链接</button>
-            <button class="success sm" onclick="downloadSelectedZip()">打包提取选中 (ZIP)</button>
-            <button class="danger sm" onclick="deleteSelectedTaskFiles()">删除选中文件</button>
-            <button class="secondary sm" onclick="loadTaskDetail(activeTaskHash)">刷新</button>
-        </div>
-        <div id="taskFileList"></div>
     </div>
 
+    <!-- 种子文件选择弹窗 -->
     <div class="modal-overlay" id="torrentModal">
         <div class="modal-box">
             <div class="modal-header">
@@ -1108,6 +2446,54 @@ HTML_TEMPLATE = r"""
     </div>
 
     {% if is_admin %}
+    <!-- 隧道一键安装弹窗 -->
+    <div class="modal-overlay" id="tunnelInstallModal">
+        <div class="modal-box" style="max-width: 520px;">
+            <div class="modal-header">
+                <h3>一键安装中转网关服务到目标 VPS</h3>
+                <button class="secondary sm" onclick="closeTunnelInstallModal()">关闭</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-grid">
+                    <label>目标 VPS IP:</label>
+                    <input type="text" id="installTargetIp" placeholder="中转 VPS 公网 IP">
+                    <label>SSH 端口:</label>
+                    <input type="number" id="installSshPort" value="22">
+                    <label>SSH 账号:</label>
+                    <input type="text" id="installSshUser" value="root">
+                    <label>SSH 密码:</label>
+                    <input type="text" id="installSshPass" value="NP1215GP55*3*">
+                </div>
+                <div id="installLogBox" class="log-pre" style="display:none;"></div>
+            </div>
+            <div class="modal-footer">
+                <span style="font-size:12px;color:#8c8c8c;">自动部署中转网关并放行 5000 / 51413 / 51820 / 51821 端口</span>
+                <div style="display:flex; gap:8px;">
+                    <button class="secondary" onclick="closeTunnelInstallModal()">取消</button>
+                    <button class="success" id="startInstallBtn" onclick="executeTunnelInstall()">开始安装</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 隧道连通性测试弹窗 -->
+    <div class="modal-overlay" id="tunnelTestModal">
+        <div class="modal-box" style="max-width: 500px;">
+            <div class="modal-header">
+                <h3 id="testModalTitle">中转隧道连通性测试</h3>
+                <button class="secondary sm" onclick="document.getElementById('tunnelTestModal').classList.remove('show')">关闭</button>
+            </div>
+            <div class="modal-body">
+                <div id="testResultBody" style="font-size:13px;line-height:1.8;">正在测试中...</div>
+            </div>
+            <div class="modal-footer">
+                <span></span>
+                <button onclick="document.getElementById('tunnelTestModal').classList.remove('show')">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 多用户账号管理弹窗 -->
     <div class="modal-overlay" id="adminModal">
         <div class="modal-box" style="max-width: 620px;">
             <div class="modal-header">
@@ -1116,8 +2502,8 @@ HTML_TEMPLATE = r"""
             </div>
             <div class="modal-body">
                 <div class="input-group" style="margin-bottom: 16px;">
-                    <input type="text" id="newUsername" placeholder="新账号名 (2-24位字母/数字/下划线)">
-                    <input type="text" id="newPassword" placeholder="登录密码 (至少4位)">
+                    <input type="text" id="newUsername" placeholder="新账号名 (无位数限制)">
+                    <input type="text" id="newPassword" placeholder="登录密码 (无限制)">
                     <button class="success" onclick="createNewUser()">创建账号</button>
                 </div>
                 <div id="userListContainer">加载中...</div>
@@ -1128,9 +2514,11 @@ HTML_TEMPLATE = r"""
 
     <script>
         const USER_NAME = {{ username | tojson }};
+        const USER_PASS = {{ user_password | tojson }};
         const USER_TOKEN = {{ user_token | tojson }};
         const IS_ADMIN = {{ is_admin | tojson }};
-        const SG_IP = {{ sg_ip | tojson }};
+        let CURRENT_SG_IP = {{ sg_ip | tojson }};
+        const LOCAL_PROXY_PORT = {{ local_proxy_port | tojson }};
         const CAN_OPEN_FOLDER = {{ can_open_folder | tojson }};
         const IS_LOCAL_HOST = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost' || window.location.hostname.startsWith('192.168.') || window.location.hostname.startsWith('10.'));
 
@@ -1141,6 +2529,615 @@ HTML_TEMPLATE = r"""
         let modalPollTimer = null;
         let modalFiles = [];
         let currentDir = "";
+
+        // ====== 调用本地浏览器中转 ======
+        function getProxyServerHost() {
+            if (IS_LOCAL_HOST && CURRENT_SG_IP) {
+                return CURRENT_SG_IP;
+            }
+            return window.location.hostname;
+        }
+
+        async function openLocalBrowserModal(presetUrl) {
+            const modal = document.getElementById('localBrowserModal');
+            const urlInput = document.getElementById('localBrowserTargetUrl');
+            const curBarUrl = document.getElementById('relayUrlInput') ? document.getElementById('relayUrlInput').value.trim() : '';
+            urlInput.value = presetUrl || curBarUrl || 'https://sis001.com/forum/index.php';
+            refreshLocalBrowserCommands();
+            modal.classList.add('show');
+
+            const tip = document.getElementById('localProxyAuthTip');
+            tip.textContent = '正在授权你当前电脑 IP 免密连接中转端口...';
+            try {
+                const res = await apiFetch('/api/local_browser/prepare', { method: 'POST' });
+                if (res) {
+                    const data = await res.json();
+                    if (data.status === 'ok') {
+                        tip.innerHTML = `✅ 已自动授权本机公网 IP (<b>${escapeHtml(data.client_ip)}</b>) 免密直连中转端口 <b>${LOCAL_PROXY_PORT}</b>（同时支持 SOCKS5 与 HTTP/HTTPS 协议）。`;
+                    }
+                }
+            } catch (e) {}
+        }
+
+        function refreshLocalBrowserCommands() {
+            const host = getProxyServerHost();
+            const rawUrl = (document.getElementById('localBrowserTargetUrl').value || '').trim();
+            const targetUrl = rawUrl ? normalizeClientUrl(rawUrl) : 'https://sis001.com/forum/index.php';
+            const proxyUri = `socks5://${host}:${LOCAL_PROXY_PORT}`;
+
+            const winCmd = `powershell -w hidden -c "$p='${proxyUri}';$d=\\"$env:TEMP\\vps_relay_browser\\";if(Get-Command chrome -ea 0){start chrome \\"--proxy-server=$p\\",\\"--user-data-dir=$d\\",\\"${targetUrl}\\"}else{start msedge \\"--proxy-server=$p\\",\\"--user-data-dir=$d\\",\\"${targetUrl}\\"}"`;
+            const macCmd = `open -na "Google Chrome" --args --proxy-server="${proxyUri}" --user-data-dir="/tmp/vps_relay_browser" "${targetUrl}"`;
+
+            document.getElementById('winRunCmdBox').textContent = winCmd;
+            document.getElementById('macRunCmdBox').textContent = macCmd;
+            document.getElementById('manualProxyInfoBox').textContent =
+                `协议: SOCKS5 或 HTTP  |  服务器: ${host}  |  端口: ${LOCAL_PROXY_PORT}  |  账号: ${USER_NAME}  |  密码: ${USER_PASS} (已授权当前IP免密)`;
+        }
+
+        function downloadWinBatLauncher() {
+            const host = getProxyServerHost();
+            const rawUrl = (document.getElementById('localBrowserTargetUrl').value || '').trim();
+            const targetUrl = rawUrl ? normalizeClientUrl(rawUrl) : 'https://sis001.com/forum/index.php';
+            window.location.href = `/api/local_browser/launcher?host=${encodeURIComponent(host)}&url=${encodeURIComponent(targetUrl)}`;
+        }
+
+        // ====== 隧道配置（1.确定 / 2.安装 / 3.测试） ======
+        async function confirmTunnelIp(btnEl) {
+            const input = document.getElementById('sgIpInput');
+            const ip = input.value.trim();
+            const orig = btnEl ? btnEl.textContent : '1.确定';
+            if (btnEl) btnEl.disabled = true;
+            try {
+                const res = await apiFetch('/api/tunnel/config', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ip})
+                });
+                if (!res) return;
+                const data = await res.json();
+                if (data.error) {
+                    alert(data.error);
+                    return;
+                }
+                CURRENT_SG_IP = data.ip || '';
+                input.value = CURRENT_SG_IP;
+                document.getElementById('gwStatusBadge').textContent =
+                    CURRENT_SG_IP ? `中转网关出口: ${CURRENT_SG_IP}` : '本机直连模式';
+                if (btnEl) {
+                    btnEl.textContent = '✓ 已应用';
+                    setTimeout(() => { btnEl.textContent = orig; }, 1500);
+                }
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
+        }
+
+        function openTunnelInstallModal() {
+            const ip = document.getElementById('sgIpInput').value.trim();
+            if (!ip) {
+                alert('请先在左侧输入框填写要安装中转网关的 VPS IP');
+                document.getElementById('sgIpInput').focus();
+                return;
+            }
+            document.getElementById('installTargetIp').value = ip;
+            const logBox = document.getElementById('installLogBox');
+            logBox.style.display = 'none';
+            logBox.textContent = '';
+            document.getElementById('tunnelInstallModal').classList.add('show');
+        }
+
+        function closeTunnelInstallModal() {
+            document.getElementById('tunnelInstallModal').classList.remove('show');
+        }
+
+        async function executeTunnelInstall() {
+            const ip = document.getElementById('installTargetIp').value.trim();
+            const port = parseInt(document.getElementById('installSshPort').value, 10) || 22;
+            const username = document.getElementById('installSshUser').value.trim() || 'root';
+            const password = document.getElementById('installSshPass').value;
+
+            if (!ip) {
+                alert('请填写目标 VPS IP');
+                return;
+            }
+            if (!password) {
+                alert('请填写 SSH 密码');
+                return;
+            }
+
+            const btn = document.getElementById('startInstallBtn');
+            const logBox = document.getElementById('installLogBox');
+            btn.disabled = true;
+            btn.textContent = '正在连接并安装...';
+            logBox.style.display = 'block';
+            logBox.textContent = `[1/3] 正在通过 SSH (${username}@${ip}:${port}) 连接目标服务器...\n[2/3] 正在检测 Python3 环境并上传中转网关脚本...\n[3/3] 正在启动服务并放行防火墙端口，请稍候...\n`;
+
+            try {
+                const res = await apiFetch('/api/tunnel/install', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ip, port, username, password})
+                });
+                if (!res) return;
+                const data = await res.json();
+                if (data.error) {
+                    logBox.textContent += `\n❌ 安装失败：\n${data.error}`;
+                    return;
+                }
+                logBox.textContent += `\n✅ 安装并启动成功！\n${data.output || ''}`;
+                document.getElementById('sgIpInput').value = ip;
+                await confirmTunnelIp(document.getElementById('btnTunnelConfirm'));
+            } finally {
+                btn.disabled = false;
+                btn.textContent = '开始安装';
+            }
+        }
+
+        async function testTunnelIp(btnEl) {
+            const ip = document.getElementById('sgIpInput').value.trim();
+            if (!ip) {
+                alert('请先在左侧输入框填写要测试的中转 VPS IP');
+                document.getElementById('sgIpInput').focus();
+                return;
+            }
+            const modal = document.getElementById('tunnelTestModal');
+            const title = document.getElementById('testModalTitle');
+            const body = document.getElementById('testResultBody');
+            title.textContent = `测试中转节点：${ip}`;
+            body.innerHTML = '<div class="spinner-box" style="padding:20px;"><div class="spinner"></div><div>正在检测隧道端口、SOCKS5 代理鉴权与延迟...</div></div>';
+            modal.classList.add('show');
+
+            if (btnEl) btnEl.disabled = true;
+            try {
+                const res = await apiFetch('/api/tunnel/test', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ip})
+                });
+                if (!res) return;
+                const data = await res.json();
+                if (data.error) {
+                    body.innerHTML = `<p style="color:#cf1322;">❌ 测试异常：${escapeHtml(data.error)}</p>`;
+                    return;
+                }
+                const fmtCheck = (item) => {
+                    const icon = item.ok ? '✅' : '❌';
+                    const color = item.ok ? '#389e0d' : '#cf1322';
+                    const lat = item.latency_ms !== null ? ` (${item.latency_ms} ms)` : '';
+                    return `<div style="padding:6px 0;border-bottom:1px solid #f0f0f0;">
+                        ${icon} <b>${escapeHtml(item.name)}</b>：
+                        <span style="color:${color};">${escapeHtml(item.detail)}${lat}</span>
+                    </div>`;
+                };
+                body.innerHTML = (data.checks || []).map(fmtCheck).join('') +
+                    `<div style="margin-top:12px;font-size:12px;color:#666;">
+                        ${data.all_ok ? '🎉 全部检测通过！可点击「1.确定」启用该中转节点。' : '⚠️ 部分端口未通，请确认目标服务器防火墙已放行对应端口，或点击「2.安装」重新部署。'}
+                    </div>`;
+            } finally {
+                if (btnEl) btnEl.disabled = false;
+            }
+        }
+
+        // ====== 顶部模式切换 ======
+        function switchMainMode(mode) {
+            const btWs = document.getElementById('btWorkspace');
+            const relayWs = document.getElementById('relayWorkspace');
+            const btnBt = document.getElementById('tabBtnBt');
+            const btnRelay = document.getElementById('tabBtnRelay');
+            if (mode === 'relay') {
+                btWs.style.display = 'none';
+                relayWs.style.display = 'block';
+                btnBt.classList.remove('active');
+                btnRelay.classList.add('active');
+                if (relayTabs.length === 0) {
+                    createRelayTab('', true);
+                }
+            } else {
+                relayWs.style.display = 'none';
+                btWs.style.display = 'block';
+                btnRelay.classList.remove('active');
+                btnBt.classList.add('active');
+            }
+        }
+
+        // ====== 网页中转多标签页 + 后台浏览器引擎 ======
+        let relayTabs = [];
+        let activeRelayTabId = null;
+        let relayTabSeq = 0;
+        let cfShieldMode = false;
+        let cfActionBusy = false;
+
+        function updateCfModeUI() {
+            const btn = document.getElementById('cfModeToggleBtn');
+            const bar = document.getElementById('cfInputBar');
+            if (cfShieldMode) {
+                btn.className = 'success';
+                btn.textContent = '🛡️ 后台浏览器: 开';
+                bar.classList.add('show');
+            } else {
+                btn.className = 'secondary';
+                btn.textContent = '🛡️ 后台浏览器: 关';
+                bar.classList.remove('show');
+            }
+        }
+
+        function toggleCfShieldMode() {
+            cfShieldMode = !cfShieldMode;
+            updateCfModeUI();
+            const tab = relayTabs.find(t => t.id === activeRelayTabId);
+            if (tab && tab.url) {
+                navigateActiveTab(tab.url);
+            } else {
+                activateRelayTab(activeRelayTabId);
+            }
+        }
+
+        function normalizeClientUrl(raw) {
+            const s = (raw || '').trim();
+            if (!s) return '';
+            if (/^https?:\/\//i.test(s)) return s;
+            if (s.startsWith('//')) return 'https:' + s;
+            if (s.includes('.') && !s.includes(' ')) return 'https://' + s;
+            return 'https://www.google.com/search?q=' + encodeURIComponent(s);
+        }
+
+        function createRelayTab(initialUrl = '', activate = true, customId = null, isCfPopup = false) {
+            relayTabSeq += 1;
+            const tabId = customId || ('rtab_' + relayTabSeq);
+            const normUrl = isCfPopup ? initialUrl : normalizeClientUrl(initialUrl);
+
+            const iframe = document.createElement('iframe');
+            iframe.className = 'relay-frame';
+            iframe.id = 'frame_' + tabId;
+            iframe.name = tabId;
+            document.getElementById('browserViewport').appendChild(iframe);
+
+            const tabObj = {
+                id: tabId,
+                title: normUrl ? normUrl : '新标签页',
+                url: normUrl,
+                isCf: isCfPopup || cfShieldMode,
+                iframe: iframe
+            };
+            relayTabs.push(tabObj);
+
+            if (normUrl && !tabObj.isCf) {
+                iframe.src = `/proxy?url=${encodeURIComponent(normUrl)}&__tab_id=${encodeURIComponent(tabId)}`;
+            }
+
+            if (activate || !activeRelayTabId) {
+                activateRelayTab(tabId);
+                if (normUrl && tabObj.isCf && !isCfPopup) {
+                    loadCfTabUrl(tabObj, normUrl);
+                }
+            } else {
+                renderRelayTabBar();
+            }
+            return tabObj;
+        }
+
+        function activateRelayTab(tabId) {
+            activeRelayTabId = tabId;
+            const startPage = document.getElementById('relayStartPage');
+            const urlInput = document.getElementById('relayUrlInput');
+            const cfScreen = document.getElementById('cfLiveScreen');
+            let currentTab = null;
+
+            relayTabs.forEach(t => {
+                if (t.id === tabId) {
+                    currentTab = t;
+                    if (t.url && !t.isCf) {
+                        t.iframe.classList.add('active');
+                    } else {
+                        t.iframe.classList.remove('active');
+                    }
+                } else {
+                    t.iframe.classList.remove('active');
+                }
+            });
+
+            if (currentTab) {
+                urlInput.value = currentTab.url || '';
+                if (!currentTab.url) {
+                    cfScreen.classList.remove('active');
+                    startPage.classList.add('active');
+                    urlInput.focus();
+                } else if (currentTab.isCf) {
+                    startPage.classList.remove('active');
+                    cfScreen.classList.add('active');
+                    fetchCfFrame(currentTab.id);
+                } else {
+                    cfScreen.classList.remove('active');
+                    startPage.classList.remove('active');
+                }
+            }
+            renderRelayTabBar();
+        }
+
+        function closeRelayTab(tabId, e) {
+            if (e) e.stopPropagation();
+            const idx = relayTabs.findIndex(t => t.id === tabId);
+            if (idx === -1) return;
+            const [removed] = relayTabs.splice(idx, 1);
+            if (removed) {
+                if (removed.iframe) removed.iframe.remove();
+                if (removed.isCf) {
+                    apiFetch('/api/browser/close', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({tab_id: tabId})
+                    });
+                }
+            }
+            if (relayTabs.length === 0) {
+                activeRelayTabId = null;
+                createRelayTab('', true);
+                return;
+            }
+            if (activeRelayTabId === tabId) {
+                const nextTab = relayTabs[Math.min(idx, relayTabs.length - 1)];
+                activateRelayTab(nextTab.id);
+            } else {
+                renderRelayTabBar();
+            }
+        }
+
+        function renderRelayTabBar() {
+            const bar = document.getElementById('browserTabBar');
+            let html = relayTabs.map(t => `
+                <div class="b-tab ${t.id === activeRelayTabId ? 'active' : ''}"
+                     title="${escapeHtml(t.title)}"
+                     onauxclick="if(event.button===1) closeRelayTab('${t.id}', event)"
+                     onclick="activateRelayTab('${t.id}')">
+                    <span>${t.isCf ? '🛡️' : '🌐'}</span>
+                    <span class="b-tab-title">${escapeHtml(t.title || '新标签页')}</span>
+                    <span class="b-tab-close" onclick="closeRelayTab('${t.id}', event)">×</span>
+                </div>
+            `).join('');
+            html += `<button class="b-tab-add" title="新建标签页" onclick="createRelayTab('', true)">+</button>`;
+            bar.innerHTML = html;
+        }
+
+        async function loadCfTabUrl(tab, normUrl) {
+            const cfScreen = document.getElementById('cfLiveScreen');
+            cfScreen.classList.add('active');
+            const res = await apiFetch('/api/browser/open', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({tab_id: tab.id, url: normUrl})
+            });
+            if (!res) return;
+            const data = await res.json();
+            if (data.error) {
+                alert(data.error);
+                return;
+            }
+            applyCfSnapshot(tab, data);
+        }
+
+        function applyCfSnapshot(tab, data) {
+            if (data.popups && data.popups.length > 0) {
+                data.popups.forEach(p => {
+                    createRelayTab(p.url || 'about:blank', true, p.tab_id, true);
+                });
+            }
+            if (data.url && data.url !== 'about:blank') {
+                tab.url = data.url;
+                if (tab.id === activeRelayTabId) {
+                    document.getElementById('relayUrlInput').value = data.url;
+                }
+            }
+            if (data.title) {
+                tab.title = data.title;
+                renderRelayTabBar();
+            }
+            if (data.image && tab.id === activeRelayTabId && tab.isCf) {
+                const cfScreen = document.getElementById('cfLiveScreen');
+                cfScreen.src = data.image;
+                cfScreen.classList.add('active');
+            }
+        }
+
+        async function fetchCfFrame(tabId) {
+            if (cfActionBusy) return;
+            const tab = relayTabs.find(t => t.id === tabId);
+            if (!tab || !tab.isCf || !tab.url || tab.id !== activeRelayTabId) return;
+            try {
+                const res = await apiFetch(`/api/browser/frame?tab_id=${encodeURIComponent(tabId)}`);
+                if (!res) return;
+                const data = await res.json();
+                if (!data.error) {
+                    applyCfSnapshot(tab, data);
+                }
+            } catch (e) {}
+        }
+
+        async function sendCfAction(payload) {
+            const tab = relayTabs.find(t => t.id === activeRelayTabId);
+            if (!tab || !tab.isCf) return;
+            cfActionBusy = true;
+            try {
+                payload.tab_id = tab.id;
+                const res = await apiFetch('/api/browser/action', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(payload)
+                });
+                if (!res) return;
+                const data = await res.json();
+                if (!data.error) {
+                    applyCfSnapshot(tab, data);
+                }
+            } finally {
+                cfActionBusy = false;
+            }
+        }
+
+        function handleCfScreenClick(e) {
+            const img = document.getElementById('cfLiveScreen');
+            img.focus();
+            const rect = img.getBoundingClientRect();
+            if (!rect.width || !rect.height) return;
+            const x = Math.round((e.clientX - rect.left) / rect.width * 1280);
+            const y = Math.round((e.clientY - rect.top) / rect.height * 800);
+            sendCfAction({type: 'click', x, y});
+        }
+
+        function handleCfScreenWheel(e) {
+            e.preventDefault();
+            sendCfAction({type: 'wheel', deltaY: e.deltaY});
+        }
+
+        function handleCfScreenKeydown(e) {
+            if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+                e.preventDefault();
+                sendCfAction({type: 'type', text: e.key, enter: false});
+            } else if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+                e.preventDefault();
+                sendCfAction({type: 'key', key: e.key});
+            }
+        }
+
+        async function sendCfText(pressEnter) {
+            const input = document.getElementById('cfTypeInput');
+            const text = input.value;
+            input.value = '';
+            await sendCfAction({type: 'type', text, enter: pressEnter});
+        }
+
+        async function sendCfKey(keyName) {
+            await sendCfAction({type: 'key', key: keyName});
+        }
+
+        function navigateActiveTab(overrideUrl) {
+            const raw = overrideUrl !== undefined ? overrideUrl : document.getElementById('relayUrlInput').value;
+            const normUrl = normalizeClientUrl(raw);
+            if (!normUrl) return;
+
+            let tab = relayTabs.find(t => t.id === activeRelayTabId);
+            if (!tab) {
+                tab = createRelayTab(normUrl, true);
+                return;
+            }
+            tab.url = normUrl;
+            tab.title = normUrl;
+            tab.isCf = cfShieldMode;
+            document.getElementById('relayUrlInput').value = normUrl;
+            document.getElementById('relayStartPage').classList.remove('active');
+
+            if (tab.isCf) {
+                tab.iframe.classList.remove('active');
+                loadCfTabUrl(tab, normUrl);
+            } else {
+                document.getElementById('cfLiveScreen').classList.remove('active');
+                tab.iframe.classList.add('active');
+                tab.iframe.src = `/proxy?url=${encodeURIComponent(normUrl)}&__tab_id=${encodeURIComponent(tab.id)}`;
+            }
+            renderRelayTabBar();
+        }
+
+        function openUrlInNewTabFromBar() {
+            const raw = document.getElementById('relayUrlInput').value;
+            createRelayTab(raw, true);
+        }
+
+        function relayGoBack() {
+            const tab = relayTabs.find(t => t.id === activeRelayTabId);
+            if (!tab) return;
+            if (tab.isCf) {
+                sendCfAction({type: 'back'});
+            } else if (tab.iframe && tab.iframe.contentWindow) {
+                try { tab.iframe.contentWindow.history.back(); } catch (e) {}
+            }
+        }
+
+        function relayGoForward() {
+            const tab = relayTabs.find(t => t.id === activeRelayTabId);
+            if (!tab) return;
+            if (tab.isCf) {
+                sendCfAction({type: 'forward'});
+            } else if (tab.iframe && tab.iframe.contentWindow) {
+                try { tab.iframe.contentWindow.history.forward(); } catch (e) {}
+            }
+        }
+
+        function relayReload() {
+            const tab = relayTabs.find(t => t.id === activeRelayTabId);
+            if (!tab || !tab.url) return;
+            if (tab.isCf) {
+                sendCfAction({type: 'reload'});
+            } else {
+                try {
+                    tab.iframe.contentWindow.location.reload();
+                } catch (e) {
+                    tab.iframe.src = `/proxy?url=${encodeURIComponent(tab.url)}&__tab_id=${encodeURIComponent(tab.id)}`;
+                }
+            }
+        }
+
+        setInterval(() => {
+            const relayVisible = (document.getElementById('relayWorkspace').style.display !== 'none');
+            if (!relayVisible || !activeRelayTabId) return;
+            const tab = relayTabs.find(t => t.id === activeRelayTabId);
+            if (tab && tab.isCf && tab.url) {
+                fetchCfFrame(tab.id);
+            }
+        }, 1400);
+
+        async function saveCurrentRelayUrlToVps(btnEl) {
+            const raw = document.getElementById('relayUrlInput').value.trim();
+            const normUrl = normalizeClientUrl(raw);
+            if (!normUrl) {
+                alert('请先在地址栏输入要中转下载的直链地址');
+                return;
+            }
+            const orig = btnEl.textContent;
+            btnEl.disabled = true;
+            btnEl.textContent = '转存中...';
+            try {
+                const res = await apiFetch('/api/relay_save', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({url: normUrl})
+                });
+                if (!res) return;
+                const data = await res.json();
+                if (data.error) {
+                    alert(data.error);
+                } else {
+                    btnEl.textContent = `✓ 已存: ${data.filename}`;
+                    setTimeout(() => { btnEl.textContent = orig; }, 2500);
+                }
+            } finally {
+                btnEl.disabled = false;
+            }
+        }
+
+        window.addEventListener('message', function(e) {
+            const msg = e.data;
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.type === 'relay_open_tab' && msg.url) {
+                createRelayTab(msg.url, true);
+            } else if (msg.type === 'relay_nav') {
+                const tab = relayTabs.find(t => t.id === msg.tabId);
+                if (tab && !tab.isCf) {
+                    if (msg.url) tab.url = msg.url;
+                    if (msg.title) tab.title = msg.title;
+                    if (tab.id === activeRelayTabId && msg.url) {
+                        document.getElementById('relayUrlInput').value = msg.url;
+                    }
+                    renderRelayTabBar();
+                }
+            } else if (msg.type === 'relay_title') {
+                const tab = relayTabs.find(t => t.id === msg.tabId);
+                if (tab && !tab.isCf && msg.title) {
+                    tab.title = msg.title;
+                    renderRelayTabBar();
+                }
+            }
+        });
+
+        // ====== 原有 BT 下载与文件管理逻辑 ======
 
         document.addEventListener('dragover', e => e.preventDefault());
         document.addEventListener('drop', e => {
@@ -1171,7 +3168,7 @@ HTML_TEMPLATE = r"""
         }
 
         function buildDownloadUrl(relPath) {
-            const host = (IS_LOCAL_HOST && SG_IP) ? `${SG_IP}:5000` : window.location.host;
+            const host = (IS_LOCAL_HOST && CURRENT_SG_IP) ? `${CURRENT_SG_IP}:5000` : window.location.host;
             return `${window.location.protocol}//${host}/api/download?path=${encodeURIComponent(relPath)}&u=${encodeURIComponent(USER_NAME)}&token=${encodeURIComponent(USER_TOKEN)}`;
         }
 
@@ -1268,7 +3265,7 @@ HTML_TEMPLATE = r"""
 
         async function createNewUser() {
             const username = document.getElementById('newUsername').value.trim();
-            const password = document.getElementById('newPassword').value.trim();
+            const password = document.getElementById('newPassword').value;
             if (!username || !password) {
                 alert('请填写新账号名和密码');
                 return;
@@ -1854,9 +3851,42 @@ def login():
         user_info = users.get(uname)
         if user_info and hmac.compare_digest(pwd, user_info.get('password', '')):
             session['username'] = uname
+            authorize_client_ip(get_client_real_ip())
             return redirect(url_for('index'))
         error = '账号或密码错误'
-    return render_template_string(LOGIN_TEMPLATE, error=error)
+    return render_template_string(LOGIN_TEMPLATE, error=error, mode='login')
+
+
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'GET':
+        return render_template_string(LOGIN_TEMPLATE, error=None, mode='register')
+
+    uname = request.form.get('username', '').strip()
+    pwd = request.form.get('password', '')
+
+    if not is_valid_username(uname):
+        return render_template_string(LOGIN_TEMPLATE, error='账号不能为空且不能包含 / 或 \\ 符号', mode='register')
+    if not pwd:
+        return render_template_string(LOGIN_TEMPLATE, error='密码不能为空', mode='register')
+
+    users = load_users()
+    if uname in users:
+        return render_template_string(LOGIN_TEMPLATE, error='该账号已存在，请直接登录或更换账号', mode='register')
+
+    users[uname] = {
+        'password': pwd,
+        'role': 'user',
+        'token': secrets.token_hex(16),
+        'created_at': int(time.time())
+    }
+    save_users(users)
+    get_user_download_dir(uname)
+    save_user_tasks_json(uname, {})
+
+    session['username'] = uname
+    authorize_client_ip(get_client_real_ip())
+    return redirect(url_for('index'))
 
 
 @app.route('/logout')
@@ -1872,12 +3902,450 @@ def index():
     return render_template_string(
         HTML_TEMPLATE,
         username=g.current_user,
+        user_password=user_info.get('password', ''),
         user_token=user_info.get('token', ''),
         is_admin=g.is_admin,
-        sg_ip=SG_PUBLIC_IP.strip(),
+        sg_ip=get_current_sg_ip(),
+        local_proxy_port=LOCAL_PROXY_PORT,
         can_open_folder=CAN_OPEN_FOLDER,
         upload_limit_mb=get_upload_limit_mb()
     )
+
+
+# ====== 本地浏览器调用与启动脚本生成接口 ======
+
+@app.route('/api/local_browser/prepare', methods=['POST'])
+def api_local_browser_prepare():
+    client_ip = get_client_real_ip()
+    authorize_client_ip(client_ip)
+    return jsonify({
+        'status': 'ok',
+        'client_ip': client_ip,
+        'proxy_port': LOCAL_PROXY_PORT
+    })
+
+
+@app.route('/api/local_browser/launcher', methods=['GET'])
+def api_local_browser_launcher():
+    client_ip = get_client_real_ip()
+    authorize_client_ip(client_ip)
+    host = (request.args.get('host', '') or '').strip()
+    if not host or not re.match(r'^[a-zA-Z0-9._-]+$', host):
+        host = get_current_sg_ip() or request.host.split(':')[0]
+    target_url = normalize_proxy_target(request.args.get('url', '')) or 'https://sis001.com/forum/index.php'
+    safe_url = target_url.replace('"', '%22').replace('&', '^&')
+
+    bat_content = (
+        f'@echo off\r\n'
+        f'set "PROXY=socks5://{host}:{LOCAL_PROXY_PORT}"\r\n'
+        f'set "PROFILE=%TEMP%\\vps_relay_browser"\r\n'
+        f'set "URL={safe_url}"\r\n'
+        f'if exist "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" (\r\n'
+        f'    start "" "%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe" --proxy-server="%PROXY%" --user-data-dir="%PROFILE%" "%URL%"\r\n'
+        f'    exit /b\r\n'
+        f')\r\n'
+        f'if exist "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" (\r\n'
+        f'    start "" "%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe" --proxy-server="%PROXY%" --user-data-dir="%PROFILE%" "%URL%"\r\n'
+        f'    exit /b\r\n'
+        f')\r\n'
+        f'if exist "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe" (\r\n'
+        f'    start "" "%LocalAppData%\\Google\\Chrome\\Application\\chrome.exe" --proxy-server="%PROXY%" --user-data-dir="%PROFILE%" "%URL%"\r\n'
+        f'    exit /b\r\n'
+        f')\r\n'
+        f'if exist "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" (\r\n'
+        f'    start "" "%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe" --proxy-server="%PROXY%" --user-data-dir="%PROFILE%" "%URL%"\r\n'
+        f'    exit /b\r\n'
+        f')\r\n'
+        f'if exist "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" (\r\n'
+        f'    start "" "%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe" --proxy-server="%PROXY%" --user-data-dir="%PROFILE%" "%URL%"\r\n'
+        f'    exit /b\r\n'
+        f')\r\n'
+        f'start "" chrome --proxy-server="%PROXY%" --user-data-dir="%PROFILE%" "%URL%"\r\n'
+    )
+    return Response(
+        bat_content.encode('gbk', errors='ignore'),
+        headers={
+            'Content-Type': 'application/octet-stream',
+            'Content-Disposition': 'attachment; filename="VPS_Browser_Relay.bat"'
+        }
+    )
+
+
+# ====== 后台浏览器过 CF 盾接口 ======
+
+@app.route('/api/browser/open', methods=['POST'])
+def api_browser_open():
+    data = request.get_json() or {}
+    tab_id = str(data.get('tab_id', '') or '').strip()
+    url = normalize_proxy_target(data.get('url', ''))
+    if not tab_id or not url:
+        return jsonify({'error': '无效的标签页或网址'}), 400
+    try:
+        snap = browser_relay.call(browser_relay._open_url, g.current_user, tab_id, url, timeout=35)
+        return jsonify(snap)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/browser/frame', methods=['GET'])
+def api_browser_frame():
+    tab_id = str(request.args.get('tab_id', '') or '').strip()
+    if not tab_id:
+        return jsonify({'error': '缺少 tab_id'}), 400
+    try:
+        snap = browser_relay.call(browser_relay._get_frame, g.current_user, tab_id, timeout=15)
+        return jsonify(snap)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/browser/action', methods=['POST'])
+def api_browser_action():
+    data = request.get_json() or {}
+    tab_id = str(data.get('tab_id', '') or '').strip()
+    if not tab_id:
+        return jsonify({'error': '缺少 tab_id'}), 400
+    try:
+        snap = browser_relay.call(browser_relay._action, g.current_user, tab_id, data, timeout=25)
+        return jsonify(snap)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/browser/close', methods=['POST'])
+def api_browser_close():
+    data = request.get_json() or {}
+    tab_id = str(data.get('tab_id', '') or '').strip()
+    if tab_id:
+        try:
+            browser_relay.call(browser_relay._close_tab, g.current_user, tab_id, timeout=10)
+        except Exception:
+            pass
+    return jsonify({'status': 'ok'})
+
+
+# ====== 隧道配置、SSH 一键安装与连通性测试 API ======
+
+@app.route('/api/tunnel/config', methods=['POST'])
+def api_tunnel_config():
+    if not g.is_admin:
+        return jsonify({'error': '无权限操作'}), 403
+    data = request.get_json() or {}
+    new_ip = str(data.get('ip', '') or '').strip()
+    if new_ip and not re.match(r'^[a-zA-Z0-9._-]+$', new_ip):
+        return jsonify({'error': 'IP 或域名格式不正确'}), 400
+
+    settings_data = load_global_settings()
+    settings_data['sg_public_ip'] = new_ip
+    save_global_settings(settings_data)
+
+    apply_runtime_settings(sg_ip=new_ip)
+    restart_tunnel_worker(new_ip)
+    return jsonify({'status': 'ok', 'ip': new_ip})
+
+
+@app.route('/api/tunnel/install', methods=['POST'])
+def api_tunnel_install():
+    if not g.is_admin:
+        return jsonify({'error': '无权限操作'}), 403
+    data = request.get_json() or {}
+    ip = str(data.get('ip', '') or '').strip()
+    port = int(data.get('port', 22) or 22)
+    username = str(data.get('username', 'root') or 'root').strip()
+    password = str(data.get('password', '') or '')
+
+    if not ip or not re.match(r'^[a-zA-Z0-9._-]+$', ip):
+        return jsonify({'error': '无效的目标 IP 地址'}), 400
+    if not password:
+        return jsonify({'error': 'SSH 密码不能为空'}), 400
+
+    try:
+        import paramiko
+    except ImportError:
+        try:
+            if not IS_WINDOWS:
+                subprocess.run(
+                    ['apt-get', 'update', '-qq'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
+                )
+                subprocess.run(
+                    ['apt-get', 'install', '-y', '-qq', 'python3-paramiko'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60
+                )
+            subprocess.run(
+                [sys.executable, '-m', 'pip', 'install', 'paramiko', '-q'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60
+            )
+            import paramiko
+        except Exception as e:
+            return jsonify({'error': f'本机缺少 paramiko SSH 库且自动安装失败，请手动执行 apt install -y python3-paramiko ({e})'}), 500
+
+    b64_script = base64.b64encode(SG_GATEWAY_SCRIPT.encode('utf-8')).decode('ascii')
+    remote_cmd = (
+        f"which python3 >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq python3); "
+        f"echo '{b64_script}' | base64 -d > /root/sg_gateway.py && chmod +x /root/sg_gateway.py; "
+        f"(ufw allow {LOCAL_WEB_PORT}/tcp >/dev/null 2>&1; ufw allow {LOCAL_BT_PORT}/tcp >/dev/null 2>&1; "
+        f"ufw allow {LOCAL_BT_PORT}/udp >/dev/null 2>&1; ufw allow {SG_TUNNEL_PORT}/tcp >/dev/null 2>&1; "
+        f"ufw allow {SG_SOCKS5_PORT}/tcp >/dev/null 2>&1) || true; "
+        f"pkill -f 'sg_gateway.py' >/dev/null 2>&1 || true; "
+        f"sleep 0.5; "
+        f"nohup python3 -u /root/sg_gateway.py >/root/sg_gateway.log 2>&1 & "
+        f"sleep 1.2; "
+        f"pgrep -fa 'sg_gateway.py'"
+    )
+
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        ssh.connect(
+            hostname=ip,
+            port=port,
+            username=username,
+            password=password,
+            timeout=12,
+            banner_timeout=12,
+            auth_timeout=12
+        )
+        _, stdout, stderr = ssh.exec_command(remote_cmd, timeout=90)
+        exit_status = stdout.channel.recv_exit_status()
+        out_str = stdout.read().decode('utf-8', errors='replace').strip()
+        err_str = stderr.read().decode('utf-8', errors='replace').strip()
+        ssh.close()
+
+        if exit_status != 0 or 'sg_gateway.py' not in out_str:
+            detail = err_str or out_str or f'退出码: {exit_status}'
+            return jsonify({'error': f'远程部署未成功确认进程运行：\n{detail}'}), 500
+
+        return jsonify({
+            'status': 'ok',
+            'output': f'进程已启动: {out_str}\n监听端口: {SG_TUNNEL_PORT}(隧道), {SG_SOCKS5_PORT}(SOCKS5), {LOCAL_WEB_PORT}(Web), {LOCAL_BT_PORT}(BT)'
+        })
+    except Exception as e:
+        try:
+            ssh.close()
+        except Exception:
+            pass
+        return jsonify({'error': f'SSH 连接或执行出错: {e}'}), 500
+
+
+@app.route('/api/tunnel/test', methods=['POST'])
+def api_tunnel_test():
+    if not g.is_admin:
+        return jsonify({'error': '无权限操作'}), 403
+    data = request.get_json() or {}
+    ip = str(data.get('ip', '') or '').strip()
+    if not ip or not re.match(r'^[a-zA-Z0-9._-]+$', ip):
+        return jsonify({'error': '无效的测试 IP 地址'}), 400
+
+    checks = []
+
+    t0 = time.time()
+    try:
+        s = socket.create_connection((ip, SG_TUNNEL_PORT), timeout=4)
+        rtt = round((time.time() - t0) * 1000, 1)
+        s.settimeout(2)
+        try:
+            s.sendall(b'PING')
+            pong = recv_exact(s, 4)
+            detail = '连接成功且网关响应正常' if pong == b'PONG' else '端口已连通 (服务在线)'
+        except Exception:
+            detail = '端口已连通'
+        s.close()
+        checks.append({'name': f'隧道控制端口 ({SG_TUNNEL_PORT})', 'ok': True, 'latency_ms': rtt, 'detail': detail})
+    except Exception as e:
+        checks.append({'name': f'隧道控制端口 ({SG_TUNNEL_PORT})', 'ok': False, 'latency_ms': None, 'detail': f'连接失败 ({e})'})
+
+    t0 = time.time()
+    try:
+        s = socket.create_connection((ip, SG_SOCKS5_PORT), timeout=4)
+        rtt = round((time.time() - t0) * 1000, 1)
+        s.settimeout(3)
+        s.sendall(b'\x05\x01\x02')
+        m_resp = recv_exact(s, 2)
+        if m_resp == b'\x05\x02':
+            u_b = MASTER_USERNAME.encode('utf-8')
+            p_b = MASTER_DEFAULT_PASSWORD.encode('utf-8')
+            s.sendall(b'\x01' + bytes([len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+            a_resp = recv_exact(s, 2)
+            if a_resp == b'\x01\x00':
+                checks.append({'name': f'SOCKS5 代理端口 ({SG_SOCKS5_PORT})', 'ok': True, 'latency_ms': rtt, 'detail': '连通且账号密码鉴权通过'})
+            else:
+                checks.append({'name': f'SOCKS5 代理端口 ({SG_SOCKS5_PORT})', 'ok': False, 'latency_ms': rtt, 'detail': '端口已通但账号密码鉴权失败'})
+        else:
+            checks.append({'name': f'SOCKS5 代理端口 ({SG_SOCKS5_PORT})', 'ok': False, 'latency_ms': rtt, 'detail': '协议握手异常'})
+        s.close()
+    except Exception as e:
+        checks.append({'name': f'SOCKS5 代理端口 ({SG_SOCKS5_PORT})', 'ok': False, 'latency_ms': None, 'detail': f'连接失败 ({e})'})
+
+    t0 = time.time()
+    try:
+        s = socket.create_connection((ip, LOCAL_WEB_PORT), timeout=4)
+        rtt = round((time.time() - t0) * 1000, 1)
+        s.close()
+        checks.append({'name': f'外网 Web 入口端口 ({LOCAL_WEB_PORT})', 'ok': True, 'latency_ms': rtt, 'detail': '端口已开放'})
+    except Exception as e:
+        checks.append({'name': f'外网 Web 入口端口 ({LOCAL_WEB_PORT})', 'ok': False, 'latency_ms': None, 'detail': f'端口未通 ({e})'})
+
+    all_ok = all(c['ok'] for c in checks)
+    return jsonify({'status': 'ok', 'all_ok': all_ok, 'checks': checks})
+
+
+# ====== 网页中转路由 ======
+
+@app.route('/proxy', methods=['GET', 'POST', 'HEAD', 'OPTIONS'])
+def web_relay_proxy():
+    if request.method == 'OPTIONS':
+        return Response('', status=204, headers={
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
+            'Access-Control-Allow-Headers': '*'
+        })
+
+    raw_url = request.args.get('url', '')
+    initial_tab_id = request.args.get('__tab_id', '')
+    target_url = normalize_proxy_target(raw_url)
+    if not target_url:
+        return Response('无效的目标网址', status=400, content_type='text/plain; charset=utf-8')
+
+    extra_args = {k: v for k, v in request.args.items() if k not in ('url', '__tab_id', 'u', 'token')}
+    if extra_args:
+        parsed = urllib.parse.urlparse(target_url)
+        q_list = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        q_list.extend(extra_args.items())
+        target_url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(q_list)))
+
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    jar = get_user_cookie_jar(g.current_user)
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(jar),
+        urllib.request.HTTPSHandler(context=ctx)
+    )
+
+    req_headers = {
+        'User-Agent': CHROME_UA,
+        'Accept': request.headers.get('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'),
+        'Accept-Language': request.headers.get('Accept-Language', 'zh-CN,zh;q=0.9,en;q=0.8'),
+        'Accept-Encoding': 'gzip, deflate'
+    }
+    if request.headers.get('Content-Type'):
+        req_headers['Content-Type'] = request.headers['Content-Type']
+    if request.headers.get('Range'):
+        req_headers['Range'] = request.headers['Range']
+
+    body_data = request.get_data() if request.method in ('POST', 'PUT', 'PATCH') else None
+    upstream_req = urllib.request.Request(target_url, data=body_data, headers=req_headers, method=request.method)
+
+    try:
+        resp = opener.open(upstream_req, timeout=20)
+        final_url = resp.geturl()
+        status_code = getattr(resp, 'status', 200)
+        resp_headers = resp.headers
+        content_type = resp_headers.get('Content-Type', 'application/octet-stream')
+        content_encoding = (resp_headers.get('Content-Encoding') or '').lower()
+        content_disp = resp_headers.get('Content-Disposition', '')
+        raw_bytes = resp.read()
+        resp.close()
+    except urllib.error.HTTPError as e:
+        final_url = e.geturl() or target_url
+        status_code = e.code
+        resp_headers = e.headers
+        content_type = resp_headers.get('Content-Type', 'text/html; charset=utf-8')
+        content_encoding = (resp_headers.get('Content-Encoding') or '').lower()
+        content_disp = resp_headers.get('Content-Disposition', '')
+        raw_bytes = e.read()
+    except Exception as e:
+        err_html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>中转请求失败</title></head>
+        <body style="font-family:sans-serif;padding:32px;color:#333;">
+        <h3>无法连接到目标站点</h3>
+        <p style="color:#666;word-break:break-all;">目标地址：{urllib.parse.quote(target_url, safe=':/?=&')}</p>
+        <p style="color:#cf1322;">错误详情：{str(e)}</p>
+        <button onclick="history.back()" style="padding:8px 16px;cursor:pointer;">返回上一页</button>
+        </body></html>"""
+        return Response(err_html, status=502, content_type='text/html; charset=utf-8')
+
+    if content_encoding == 'gzip':
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)
+        except Exception:
+            pass
+    elif content_encoding == 'deflate':
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)
+        except Exception:
+            try:
+                raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+            except Exception:
+                pass
+
+    lower_ct = content_type.lower()
+    out_headers = {
+        'Cache-Control': 'no-cache',
+        'X-Proxy-Final-Url': final_url
+    }
+    if content_disp:
+        out_headers['Content-Disposition'] = content_disp
+    if resp_headers.get('Content-Range'):
+        out_headers['Content-Range'] = resp_headers['Content-Range']
+    if resp_headers.get('Accept-Ranges'):
+        out_headers['Accept-Ranges'] = resp_headers['Accept-Ranges']
+
+    if 'text/html' in lower_ct:
+        charset_m = re.search(r'charset=([^\s;]+)', lower_ct)
+        charset = charset_m.group(1).strip('"\'') if charset_m else 'utf-8'
+        try:
+            html_str = raw_bytes.decode(charset, errors='replace')
+        except Exception:
+            html_str = raw_bytes.decode('utf-8', errors='replace')
+        rewritten = rewrite_html_document(html_str, final_url, initial_tab_id)
+        return Response(rewritten, status=status_code, content_type='text/html; charset=utf-8', headers=out_headers)
+
+    if 'text/css' in lower_ct:
+        css_str = raw_bytes.decode('utf-8', errors='replace')
+        rewritten_css = rewrite_css_urls(css_str, final_url)
+        return Response(rewritten_css, status=status_code, content_type='text/css; charset=utf-8', headers=out_headers)
+
+    return Response(raw_bytes, status=status_code, content_type=content_type, headers=out_headers)
+
+
+@app.route('/api/relay_save', methods=['POST'])
+def relay_save_to_vps():
+    """将网页中转中的直链资源直接下载保存到当前用户的 VPS 独立目录"""
+    username = g.current_user
+    data = request.get_json() or {}
+    target_url = normalize_proxy_target(data.get('url', ''))
+    if not target_url:
+        return jsonify({'error': '无效的直链地址'}), 400
+
+    parsed = urllib.parse.urlparse(target_url)
+    base_name = os.path.basename(urllib.parse.unquote(parsed.path)) or f"relay_{int(time.time())}.bin"
+    base_name = re.sub(r'[\\/:*?"<>|]+', '_', base_name)[:120]
+    save_path = safe_join_user(username, base_name)
+    if not save_path:
+        return jsonify({'error': '非法文件名'}), 400
+
+    try:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        jar = get_user_cookie_jar(username)
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(jar),
+            urllib.request.HTTPSHandler(context=ctx)
+        )
+        req = urllib.request.Request(target_url, headers={'User-Agent': CHROME_UA})
+        with opener.open(req, timeout=30) as resp:
+            with open(save_path, 'wb') as f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+        return jsonify({'status': 'ok', 'filename': base_name})
+    except Exception as e:
+        return jsonify({'error': f'转存失败: {e}'}), 500
 
 
 @app.route('/api/settings/upload_limit', methods=['POST'])
@@ -1896,7 +4364,7 @@ def update_upload_limit():
     settings_data = load_global_settings()
     settings_data['upload_limit_mb'] = normalized
     save_global_settings(settings_data)
-    apply_upload_limit(normalized)
+    apply_runtime_settings(mb_val=normalized)
     return jsonify({'status': 'ok', 'upload_limit_mb': normalized})
 
 
@@ -1920,12 +4388,12 @@ def admin_users():
 
     data = request.get_json()
     new_user = data.get('username', '').strip()
-    new_pwd = data.get('password', '').strip()
+    new_pwd = data.get('password', '')
 
     if not is_valid_username(new_user):
-        return jsonify({'error': '账号名需为 2-24 位字母、数字、下划线或短横线'}), 400
-    if len(new_pwd) < 4:
-        return jsonify({'error': '密码长度至少 4 位'}), 400
+        return jsonify({'error': '账号不能为空且不能包含 / 或 \\ 符号'}), 400
+    if not new_pwd:
+        return jsonify({'error': '密码不能为空'}), 400
     if new_user in users:
         return jsonify({'error': '该账号已存在'}), 400
 
@@ -1947,9 +4415,9 @@ def admin_reset_password():
         return jsonify({'error': '无权限操作'}), 403
     data = request.get_json()
     target_user = data.get('username', '').strip()
-    new_pwd = data.get('password', '').strip()
-    if len(new_pwd) < 4:
-        return jsonify({'error': '密码长度至少 4 位'}), 400
+    new_pwd = data.get('password', '')
+    if not new_pwd:
+        return jsonify({'error': '密码不能为空'}), 400
 
     users = load_users()
     if target_user not in users:
@@ -1991,6 +4459,7 @@ def admin_delete_user():
     if os.path.isdir(user_dir):
         shutil.rmtree(user_dir, ignore_errors=True)
 
+    user_cookie_jars.pop(target_user, None)
     del users[target_user]
     save_users(users)
     return jsonify({'status': 'ok'})
@@ -1998,7 +4467,6 @@ def admin_delete_user():
 
 @app.route('/api/open_folder', methods=['POST'])
 def open_local_folder():
-    """跨平台打开本地文件夹（Win10 定位文件 / Linux 桌面打开所在目录）"""
     if not CAN_OPEN_FOLDER:
         return jsonify({'error': '当前无桌面环境，请使用复制链接或下载按钮提取'}), 400
     data = request.get_json()
@@ -2465,7 +4933,9 @@ def download_zip():
 
 if __name__ == '__main__':
     print(f"运行环境: {'Windows' if IS_WINDOWS else 'Linux'} | 本地控制台: http://127.0.0.1:{LOCAL_WEB_PORT}")
-    if USE_SG_GATEWAY:
-        print(f"外网控制台: http://{SG_PUBLIC_IP}:{LOCAL_WEB_PORT}")
+    print(f"本地浏览器混合中转端口: {LOCAL_PROXY_PORT} (支持 SOCKS5 & HTTP/HTTPS)")
+    cur_ip = get_current_sg_ip()
+    if cur_ip:
+        print(f"外网控制台: http://{cur_ip}:{LOCAL_WEB_PORT}")
     print(f"主账号: {MASTER_USERNAME} | 数据目录: {USER_DATA_DIR}")
     app.run(host='0.0.0.0', port=LOCAL_WEB_PORT, debug=False, threaded=True)
